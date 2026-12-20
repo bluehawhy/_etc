@@ -792,6 +792,7 @@ class MpdUrlFinder:
     def find_mpd_url(self, iframe_url: str, *, debug_dom=False, wait_seconds=10) -> tuple:
         """재생 후 브라우저가 정상 수신한 비보호 DASH 응답을 확인한다."""
         print("  🔍 MPD 스트리밍 주소 탐색 중...")
+        self.manifest_body = None
         self.driver.get("about:blank")  # 직전 재생기를 종료한 뒤 남은 요청을 비운다.
         self.driver.get_log("performance")
         self.driver.get(iframe_url)
@@ -852,6 +853,7 @@ class MpdUrlFinder:
                 checked.add(request_id)
                 kind = _dash_manifest_kind(body)
                 if kind == "clear":
+                    self.manifest_body = body
                     return raw
                 manifest_issues.add(kind)
             return False
@@ -929,24 +931,49 @@ def _ffmpeg_failure(stderr):
     return {"reason": kind, "http_statuses": statuses}
 
 
+def _manifest_for_pipe(body, url):
+    """Reuse the checked manifest, keeping its original HTTPS base for relative segments."""
+    if _dash_manifest_kind(body) != "clear":
+        return None
+    root = ET.fromstring(body)
+    namespace = root.tag.rsplit("}", 1)[0] + "}" if "}" in root.tag else ""
+    bases = root.findall(f"{namespace}BaseURL")
+    if not bases:
+        base = ET.Element(f"{namespace}BaseURL")
+        base.text = urljoin(url, ".")
+        root.insert(0, base)
+        bases = [base]
+    for base in bases:
+        resolved = urljoin(url, (base.text or "").strip())
+        parsed = urlsplit(resolved)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
+            return None
+        base.text = resolved
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
 class StandardDashDownloader:
     """브라우저에서 비보호로 확인된 일반 MPD를 FFmpeg에 넘긴다."""
 
-    def __init__(self, url, output_filename):
+    def __init__(self, url, output_filename, *, manifest_body=None):
         self.url = url
+        self.manifest_body = manifest_body
         self.output_filename = Path(output_filename)
 
     def download(self):
         with TemporaryDirectory(prefix="daum-dash-", dir=self.output_filename.parent) as directory:
             temp = Path(directory) / "video.mp4"
             # 로그인 쿠키나 인증 헤더를 건네지 않는다. 네트워크 거부는 실패로 종료한다.
-            def convert(*, sequential=False):
-                opts = ["-seekable", "0"] if sequential else []
+            def convert(*, sequential=False, manifest=None):
+                opts = ["-f", "dash"] if manifest is not None else ["-seekable", "0"] if sequential else []
+                source = "pipe:0" if manifest is not None else self.url
+                protocols = "pipe,https,tls,tcp" if manifest is not None else "https,tls,tcp"
                 return subprocess.run(
                     ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "warning", "-y",
-                     "-protocol_whitelist", "https,tls,tcp", *opts, "-i", self.url,
+                     "-protocol_whitelist", protocols, *opts, "-i", source,
                      "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", str(temp)],
-                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900,
+                    check=False, input=manifest, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE, timeout=900,
                 )
 
             try:
@@ -955,8 +982,13 @@ class StandardDashDownloader:
                     details = _ffmpeg_failure(result.stderr)
                     if details["reason"] == "http_error" and details["http_statuses"] == [416]:
                         temp.unlink(missing_ok=True)
-                        diagnostic("dash_export", result="retry_without_manifest_range", http_statuses=[416])
-                        result = convert(sequential=True)
+                        manifest = _manifest_for_pipe(self.manifest_body, self.url)
+                        if manifest is None:
+                            diagnostic("dash_export", result="retry_without_manifest_range", http_statuses=[416])
+                            result = convert(sequential=True)
+                        else:
+                            diagnostic("dash_export", result="retry_with_browser_manifest", http_statuses=[416])
+                            result = convert(manifest=manifest)
             except FileNotFoundError as exc:
                 if exc.filename != "ffmpeg":
                     raise
@@ -1177,7 +1209,9 @@ def _run(args):
                 continue
             name = urlsplit(mpd_url).path.rsplit("/", 1)[-1].lower()
             if name.endswith(".mpd") and name != "adaptive.mpd":
-                downloader = StandardDashDownloader(mpd_url, output_filename)
+                body = getattr(finder, "manifest_body", None)
+                downloader = StandardDashDownloader(mpd_url, output_filename,
+                                                    **({"manifest_body": body} if isinstance(body, bytes) else {}))
             else:
                 downloader = KakaoMpdDownloader(mpd_url, headers, cookies, output_filename)
             try:

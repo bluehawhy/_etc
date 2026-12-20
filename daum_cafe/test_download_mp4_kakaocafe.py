@@ -728,5 +728,33 @@ class ManualCafeLoginTests(unittest.TestCase):
         self.assertFalse(dest.exists())
 
 
+    def test_416_reuses_checked_browser_manifest_without_new_manifest_request(self):
+        self.download_dir.mkdir()
+        dest = self.download_dir / "browser.mp4"
+        body = b'<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period/></MPD>'
+        calls = []
+        def run(argv, **kwargs):
+            calls.append(argv)
+            if len(calls) == 1:
+                self.assertIsNone(kwargs["input"])
+                return MagicMock(returncode=8, stderr=b"HTTP error 416 Requested Range Not Satisfiable")
+            self.assertIn("pipe:0", argv)
+            self.assertIn(b"https://media.example/videos/", kwargs["input"])
+            self.assertNotIn(b"PRIVATE_TOKEN", kwargs["input"])
+            Path(argv[-1]).write_bytes(b"movie")
+            return MagicMock(returncode=0)
+
+        with patch.object(app.subprocess, "run", side_effect=run):
+            self.assertTrue(app.StandardDashDownloader(
+                "https://media.example/videos/main.mpd?token=PRIVATE_TOKEN", dest, manifest_body=body,
+            ).download())
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(dest.read_bytes(), b"movie")
+
+    def test_protected_manifest_cannot_be_reused_by_pipe(self):
+        body = b'<MPD><Period><ContentProtection/></Period></MPD>'
+        self.assertIsNone(app._manifest_for_pipe(body, "https://media.example/main.mpd"))
+
+
 if __name__ == "__main__":
     unittest.main()
