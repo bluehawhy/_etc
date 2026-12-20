@@ -59,3 +59,5 @@ python daum_cafe/download_mp4_kakaocafe.py --debug-dom '게시글 URL'
 파일명이 `adaptive.mpd`가 아닌 표준 DASH도 처리합니다. 브라우저가 받은 MPD가 비보호 정적 영상일 때만 FFmpeg 저장을 시도합니다. 보호된 영상이나 라이브 스트림은 저장하지 않으며 FFmpeg에 로그인 쿠키를 넘기지 않습니다.
 
 위 명령은 저장소 최상위에서 실행합니다. 기존 `python download_mp4_kakaocafe.py` 명령도 계속 동작하며 저장 위치는 같습니다. 로그·다운로드 폴더는 필요할 때 자동 생성되며 Git에 포함되지 않습니다. 기존에 루트에 저장한 파일은 자동으로 옮기지 않습니다.
+
+FFmpeg 저장 실패 시 `dash_export`에 `reason`과 확인된 HTTP 상태만 기록합니다. FFmpeg 오류 원문, 서명된 URL 및 토큰은 로그 파일에 기록하지 않습니다.

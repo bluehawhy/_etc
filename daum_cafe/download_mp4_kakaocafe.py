@@ -899,6 +899,36 @@ class MpdUrlFinder:
 # ==============================================================================
 # 3. Target URL(MPD)을 통해 동영상을 다운로드하고 합성하는 Class
 # ==============================================================================
+def _ffmpeg_failure(stderr):
+    """Keep only structured categories. FFmpeg stderr may contain signed player URLs."""
+    text = (stderr or b"").decode("utf-8", "replace") if not isinstance(stderr, str) else stderr
+    statuses = sorted({int(code) for code in re.findall(
+        r"(?i)\b(?:http(?:/\d(?:\.\d)?)?(?:\s+error)?|server returned)\s+([45]\d\d)\b", text
+    )})
+    message = text.casefold()
+    if 401 in statuses or 403 in statuses or "forbidden" in message or "unauthorized" in message:
+        kind = "access_denied"
+    elif statuses:
+        kind = "http_error"
+    elif "not on whitelist" in message or "protocol not found" in message:
+        kind = "protocol_unavailable"
+    elif any(needle in message for needle in ("certificate", "tls handshake", "ssl error")):
+        kind = "tls_error"
+    elif "invalid data" in message or "invalid manifest" in message:
+        kind = "invalid_media"
+    elif "matches no streams" in message or "could not find codec parameters" in message:
+        kind = "stream_unavailable"
+    elif "no such file or directory" in message:
+        kind = "path_not_found"
+    elif "permission denied" in message:
+        kind = "permission_denied"
+    elif "timed out" in message:
+        kind = "timeout"
+    else:
+        kind = "unknown"
+    return {"reason": kind, "http_statuses": statuses}
+
+
 class StandardDashDownloader:
     """브라우저에서 비보호로 확인된 일반 MPD를 FFmpeg에 넘긴다."""
 
@@ -910,14 +940,27 @@ class StandardDashDownloader:
         with TemporaryDirectory(prefix="daum-dash-", dir=self.output_filename.parent) as directory:
             temp = Path(directory) / "video.mp4"
             # 로그인 쿠키나 인증 헤더를 건네지 않는다. 네트워크 거부는 실패로 종료한다.
-            result = subprocess.run(
-                ["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
-                 "-protocol_whitelist", "https,tls,tcp", "-i", self.url,
-                 "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", str(temp)],
-                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=900,
-            )
-            if result.returncode != 0 or not temp.is_file() or temp.stat().st_size == 0:
-                diagnostic("dash_export", result="ffmpeg_failed", exit_code=result.returncode)
+            try:
+                result = subprocess.run(
+                    ["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+                     "-protocol_whitelist", "https,tls,tcp", "-i", self.url,
+                     "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", str(temp)],
+                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900,
+                )
+            except FileNotFoundError as exc:
+                if exc.filename != "ffmpeg":
+                    raise
+                diagnostic("dash_export", result="ffmpeg_failed", reason="ffmpeg_not_found")
+                return False
+            except subprocess.TimeoutExpired:
+                diagnostic("dash_export", result="ffmpeg_failed", reason="timeout")
+                return False
+            if result.returncode != 0:
+                details = _ffmpeg_failure(result.stderr)
+                diagnostic("dash_export", result="ffmpeg_failed", exit_code=result.returncode, **details)
+                return False
+            if not temp.is_file() or temp.stat().st_size == 0:
+                diagnostic("dash_export", result="ffmpeg_failed", exit_code=0, reason="empty_output")
                 return False
             temp.replace(self.output_filename)
             diagnostic("dash_export", result="saved")
