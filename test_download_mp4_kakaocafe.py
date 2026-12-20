@@ -573,5 +573,46 @@ class ManualCafeLoginTests(unittest.TestCase):
                 self.assertFalse(app.player_url_allowed(address))
 
 
+    def test_player_clicks_visible_play_then_detects_successful_manifest(self):
+        driver = self.browser()
+        driver.current_url = PLAYER
+        driver.get.side_effect = None
+        button = MagicMock(text="재생", tag_name="button")
+        button.get_dom_attribute.return_value = None
+        driver.find_elements.return_value = [button]
+        driver.execute_script.side_effect = [False, "agent"]
+        url = "https://media.example/adaptive.mpd?token=PRIVATE"
+        event = {"message": json.dumps({"message": {"method": "Network.responseReceived",
+                 "params": {"response": {"url": url, "status": 200}}}})}
+        driver.get_log.side_effect = [[], [], [event]]
+        finder = app.MpdUrlFinder.__new__(app.MpdUrlFinder)
+        finder.driver = driver
+        log = io.StringIO()
+        with redirect_stderr(log):
+            result, headers, _ = finder.find_mpd_url(PLAYER, wait_seconds=0)
+        self.assertEqual(result, url)
+        self.assertEqual(headers["User-Agent"], "agent")
+        self.assertEqual([call.args[0] for call in driver.get.call_args_list], ["about:blank", PLAYER])
+        button.click.assert_called_once()
+        self.assertIn('"result": "clicked"', log.getvalue())
+        self.assertNotIn("PRIVATE", log.getvalue())
+
+    def test_player_does_not_click_when_manifest_access_is_denied(self):
+        driver = self.browser()
+        driver.current_url = PLAYER
+        driver.get.side_effect = None
+        event = {"message": json.dumps({"message": {"method": "Network.responseReceived",
+                 "params": {"response": {"url": "https://media.example/adaptive.mpd", "status": 403}}}})}
+        driver.get_log.side_effect = [[], [event]]
+        finder = app.MpdUrlFinder.__new__(app.MpdUrlFinder)
+        finder.driver = driver
+        log = io.StringIO()
+        with redirect_stderr(log):
+            self.assertEqual(finder.find_mpd_url(PLAYER, wait_seconds=0), (None, {}, []))
+        driver.find_elements.assert_not_called()
+        driver.get_cookies.assert_not_called()
+        self.assertIn('"result": "access_denied"', log.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

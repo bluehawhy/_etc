@@ -17,7 +17,7 @@ from bs4 import BeautifulSoup
 
 from selenium import webdriver
 from selenium.common.exceptions import (
-    NoSuchFrameException, NoSuchWindowException, StaleElementReferenceException, TimeoutException, WebDriverException,
+    ElementClickInterceptedException, NoSuchFrameException, NoSuchWindowException, StaleElementReferenceException, TimeoutException, WebDriverException,
 )
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
@@ -727,33 +727,104 @@ class MpdUrlFinder:
             options=chrome_options
         )
 
-    def find_mpd_url(self, iframe_url: str, *, debug_dom=False) -> tuple:
-        """iframe 페이지에 접근하여 네트워크 로그 중 adaptive.mpd URL과 헤더, 쿠키를 추출합니다."""
-        print(f"  🔍 MPD 스트리밍 주소 탐색 중...")
+    @staticmethod
+    def _play(driver):
+        if not player_url_allowed(driver.current_url):
+            return False
+        if driver.execute_script(
+            "return Array.from(document.querySelectorAll('video')).some(v => !v.paused && !v.ended);"
+        ):
+            return "already_playing"
+        controls = _visible_elements(driver, By.CSS_SELECTOR, "button, [role='button']")
+        # A nested role=button wrapper can duplicate the real button; prefer the native one.
+        matches = [el for el in controls if el.is_enabled() and any(
+            _compact(label or "") in {"재생", "동영상재생", "play", "playvideo"}
+            for label in (el.text, el.get_dom_attribute("aria-label"), el.get_dom_attribute("title"))
+        )]
+        native = [el for el in matches if el.tag_name == "button"]
+        choices = native or matches
+        if len(choices) != 1:
+            return False
+        try:
+            choices[0].click()
+        except (StaleElementReferenceException, ElementClickInterceptedException):
+            return False
+        return "clicked"
+
+    def find_mpd_url(self, iframe_url: str, *, debug_dom=False, wait_seconds=10) -> tuple:
+        """재생 후 미디어 응답을 기다린다. 기존 adaptive.mpd만 저장 경로로 넘긴다."""
+        print("  🔍 MPD 스트리밍 주소 탐색 중...")
+        self.driver.get("about:blank")  # 직전 재생기를 종료한 뒤 남은 요청을 비운다.
+        self.driver.get_log("performance")
         self.driver.get(iframe_url)
-        time.sleep(3)  # 재생 준비 대기
+        formats = set()
+        statuses = set()
+        refused = set()
+
+        def poll(driver):
+            feed = driver.get_log("performance")
+            for entry in feed:
+                try:
+                    message = json.loads(entry["message"])["message"]
+                    method = message["method"]
+                    if method == "Network.requestWillBeSent":
+                        raw = message["params"]["request"]["url"]
+                        status = None
+                    elif method == "Network.responseReceived":
+                        response = message["params"]["response"]
+                        raw, status = response["url"], int(response["status"])
+                    else:
+                        continue
+                    parts = urlsplit(raw)
+                    if parts.scheme != "https" or not parts.hostname or parts.username is not None:
+                        continue
+                    name = parts.path.rsplit("/", 1)[-1].lower()
+                    kind = next((kind for suffix, kind in
+                                 ((".mpd", "dash"), (".m3u8", "hls"), (".mp4", "mp4"))
+                                 if name.endswith(suffix)), None)
+                    if not kind:
+                        continue
+                    formats.add(kind)
+                    if status is not None:
+                        statuses.add(status)
+                    if name == "adaptive.mpd" and status in {401, 403}:
+                        refused.add(raw)
+                    if (name == "adaptive.mpd" and status is not None and
+                            200 <= status < 300 and raw not in refused):
+                        return raw
+                except (KeyError, TypeError, ValueError):
+                    continue
+            return False
+
         _debug_auth_html(self.driver, "player_open", debug_dom,
                          hosts=PLAYER_HOSTS, location="player_window")
-
-        mpd_url = None
-        logs = self.driver.get_log("performance")
-
-        for entry in logs:
+        mpd_url = poll(self.driver)
+        if not mpd_url and not refused:
             try:
-                message = json.loads(entry["message"])["message"]
-                if message["method"] == "Network.requestWillBeSent":
-                    url = message["params"]["request"]["url"]
-                    if "adaptive.mpd" in url:
-                        mpd_url = url
-                        break
-            except Exception:
-                continue
+                action = WebDriverWait(self.driver, min(wait_seconds, 4), poll_frequency=0.25).until(
+                    self._play
+                )
+            except TimeoutException:
+                action = "button_unavailable"
+            diagnostic("player_play", result=action)
+            try:
+                mpd_url = WebDriverWait(
+                    self.driver, wait_seconds, poll_frequency=0.25
+                ).until(lambda driver: poll(driver) or ("refused" if refused else False))
+            except TimeoutException:
+                mpd_url = None
+            if mpd_url == "refused":
+                mpd_url = None
+            _debug_auth_html(self.driver, "after_play", debug_dom,
+                             hosts=PLAYER_HOSTS, location="player_window")
 
+        diagnostic("media_observation", formats=sorted(formats), http_statuses=sorted(statuses),
+                   result="manifest_found" if mpd_url else "access_denied" if refused else "unsupported_or_missing")
+        if not mpd_url:
+            return None, {}, []
         cookies = self.driver.get_cookies()
         user_agent = self.driver.execute_script("return navigator.userAgent;")
-        
-        headers = {"User-Agent": user_agent}
-        return mpd_url, headers, cookies
+        return mpd_url, {"User-Agent": user_agent}, cookies
 
     def close(self):
         self.driver.quit()
