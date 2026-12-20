@@ -1,10 +1,11 @@
 import os
+from pathlib import Path
 from pdf2image import convert_from_path
 from PIL import Image
 
 def pdf_to_cropped_images(
     pdf_path: str,
-    output_dir: str = "output_images",
+    output_dir=None,
     dpi: int = 300,
     page_numbers: list = None,
     crop_box: tuple = None,
@@ -23,6 +24,7 @@ def pdf_to_cropped_images(
     """
     
     # 출력 디렉토리 생성
+    output_dir = Path(output_dir) if output_dir else Path(__file__).resolve().parent / "output"
     os.makedirs(output_dir, exist_ok=True)
 
     print(f"📄 PDF 변환 중: {pdf_path}")
@@ -60,6 +62,8 @@ if __name__ == "__main__":
     import fitz  # PyMuPDF
 
     pdf_path = r"C:\Users\ssdef\Downloads\JEJU_MAP_KOREAN.pdf" 
+    output_dir = Path(__file__).resolve().parent / "output"
+    output_dir.mkdir(exist_ok=True)
     doc = fitz.open(pdf_path)
 
     for i, page in enumerate(doc):
@@ -68,7 +72,7 @@ if __name__ == "__main__":
         pix = page.get_pixmap(matrix=mat)
         
         # 이미지 저장
-        pix.save(f"page_{i + 1}.png")
+        pix.save(str(output_dir / f"page_{i + 1}.png"))
 
     doc.close()
     #PDF_FILE = r"C:\Users\ssdef\Downloads\JEJU_MAP_KOREAN.pdf"  # 변환할 PDF 경로

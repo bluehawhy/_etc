@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import MagicMock, patch
 
-import download_mp4_kakaocafe as app
+from daum_cafe import download_mp4_kakaocafe as app
 
 ARTICLE = "https://cafe.daum.net/sample/board/123"
 FRAME = "https://cafe.daum.net/_c21_/bbs_read?datanum=123"
@@ -23,22 +23,12 @@ class ManualCafeLoginTests(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.log_dir = Path(directory.name)
-        original = app.open_diagnostic_log
-
-        def isolated_log():
-            # 파일 생성 구현은 그대로 쓰고 실행 디렉터리만 테스트 폴더로 바꾼다.
-            import os
-            cwd = Path.cwd()
-            try:
-                os.chdir(directory.name)
-                return original()
-            finally:
-                os.chdir(cwd)
-
-        logger = patch.object(app, "open_diagnostic_log", side_effect=isolated_log)
-        logger.start()
-        self.addCleanup(logger.stop)
+        self.log_dir = Path(directory.name) / "logs"
+        self.download_dir = Path(directory.name) / "downloads"
+        for key, value in (("LOG_DIR", self.log_dir), ("DOWNLOAD_DIR", self.download_dir)):
+            override = patch.object(app, key, value)
+            override.start()
+            self.addCleanup(override.stop)
 
     def browser(self, html=HTML):
         driver = MagicMock()
@@ -191,7 +181,7 @@ class ManualCafeLoginTests(unittest.TestCase):
             self.assertEqual(app.main([ARTICLE]), 0)
             players.return_value.find_mpd_url.assert_called_once_with(PLAYER)
             downloader.assert_called_once_with("test", {"User-Agent": "test"},
-                                               player_cookies, "테스트 영상.mp4")
+                                               player_cookies, str(self.download_dir / "테스트 영상.mp4"))
 
 
     def test_timeout_explains_unsupported_markup_without_private_data(self):
@@ -628,7 +618,8 @@ class ManualCafeLoginTests(unittest.TestCase):
                 self.assertEqual(app._dash_manifest_kind(body), kind)
 
     def test_standard_dash_is_saved_atomically_without_auth_headers(self):
-        output = self.log_dir / "output.mp4"
+        self.download_dir.mkdir()
+        output = self.download_dir / "output.mp4"
         url = "https://media.example/example.mpd"
         def run(argv, **kwargs):
             self.assertEqual(argv[argv.index("-i") + 1], url)
@@ -652,8 +643,32 @@ class ManualCafeLoginTests(unittest.TestCase):
             finder.return_value.find_mpd_url.return_value = (url, {}, [])
             standard.return_value.download.return_value = True
             self.assertEqual(app.main([ARTICLE]), 0)
-        standard.assert_called_once_with(url, "fixture.mp4")
+        standard.assert_called_once_with(url, str(self.download_dir / "fixture.mp4"))
         legacy.assert_not_called()
+
+
+    def test_output_directories_are_next_to_tool_not_the_current_directory(self):
+        self.assertEqual(app.TOOL_DIR.name, "daum_cafe")
+        logs = self.log_dir
+        with patch.object(app, "read_cafe_url", side_effect=app.TimeoutException):
+            self.assertEqual(app.main([ARTICLE]), 1)
+        self.assertEqual(len(list(logs.glob("*.log"))), 1)
+        self.assertFalse(self.download_dir.exists())
+
+    def test_legacy_intermediates_are_cleaned_inside_download_directory(self):
+        self.download_dir.mkdir()
+        dest = self.download_dir / "legacy.mp4"
+        downloader = app.KakaoMpdDownloader("https://media.example/adaptive.mpd", output_filename=dest)
+        def track(_, __, path, *args):
+            self.assertEqual(path.parent.parent, self.download_dir)
+            path.write_bytes(b"track")
+            return True
+        def mux(argv, **kwargs):
+            Path(argv[-1]).write_bytes(b"movie")
+        with patch.object(downloader, "_download_track", side_effect=track), \
+             patch.object(app.subprocess, "run", side_effect=mux):
+            self.assertTrue(downloader.download())
+        self.assertEqual(list(self.download_dir.iterdir()), [dest])
 
 
 if __name__ == "__main__":

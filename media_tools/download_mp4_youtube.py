@@ -1,4 +1,5 @@
 import re
+from pathlib import Path
 import pyperclip
 import yt_dlp
 
@@ -43,10 +44,12 @@ def download_youtube_video(url: str = None):
         url = clean_youtube_url(url)
 
     # 2. yt-dlp 옵션 설정
+    downloads = Path(__file__).resolve().parent / 'downloads'
+    downloads.mkdir(exist_ok=True)
     ydl_opts = {
         'format': 'bestvideo+bestaudio/best',
         'merge_output_format': 'mp4',
-        'outtmpl': '%(title)s.%(ext)s',
+        'outtmpl': str(downloads / '%(title)s.%(ext)s'),
         'noplaylist': True,
         # 🔥 이 부분을 추가해 주세요
         'remote_components': ['ejs:github'],

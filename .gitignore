@@ -1,2 +1,8 @@
 노래/
 *.log
+/daum_cafe/logs/
+/daum_cafe/downloads/
+__pycache__/
+.DS_Store
+/media_tools/downloads/
+/pdf_tools/output/

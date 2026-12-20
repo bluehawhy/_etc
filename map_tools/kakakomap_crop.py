@@ -1,5 +1,7 @@
 import os
 import time
+from tempfile import TemporaryDirectory
+from pathlib import Path
 from PIL import Image
 import pandas as pd
 from selenium import webdriver
@@ -101,23 +103,16 @@ class KakaoSkyviewCapturer:
         self.driver.save_screenshot(save_path)
       else:
         # 크롭 처리 후 저장
-        temp_path = "temp_capture.png"
-        self.driver.save_screenshot(temp_path)
-
-        img = Image.open(temp_path)
-        width, height = img.size
-
-        crop_w, crop_h = crop_size
-        left = (width - crop_w) / 2
-        top = (height - crop_h) / 2
-        right = (width + crop_w) / 2
-        bottom = (height + crop_h) / 2
-
-        cropped_img = img.crop((left, top, right, bottom))
-        cropped_img.save(save_path)
-
-        if os.path.exists(temp_path):
-          os.remove(temp_path)
+        with TemporaryDirectory(prefix="kakao-map-") as directory:
+          temp_path = str(Path(directory) / "capture.png")
+          if not self.driver.save_screenshot(temp_path):
+            raise OSError("임시 스크린샷을 저장하지 못했습니다.")
+          with Image.open(temp_path) as img:
+            width, height = img.size
+            crop_w, crop_h = crop_size
+            left = (width - crop_w) / 2
+            top = (height - crop_h) / 2
+            img.crop((left, top, left + crop_w, top + crop_h)).save(save_path)
 
       print(f"[{lat}, {lng}] -> '{save_path}' 저장 완료")
 
