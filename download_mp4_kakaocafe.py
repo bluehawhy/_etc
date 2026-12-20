@@ -341,6 +341,7 @@ CAFE_LOGIN_LABELS = {"로그인", "카카오로그인", "카카오계정으로�
 ACCOUNT_CHOOSER_HEADINGS = {
     "계정선택", "카카오계정선택", "계정을선택해주세요", "카카오계정을선택해주세요",
     "로그인할계정을선택해주세요", "로그인할카카오계정을선택해주세요",
+    "로그인할카카오계정선택",
 }
 ACCOUNT_EMAIL = re.compile(r"[\w.+*•-]+@[\w.-]+\.[a-zA-Z]{2,}")
 
@@ -408,21 +409,33 @@ def _find_auth_window(driver, original_tab, previous_handles):
 
 
 def _single_kakao_account(driver):
-    # 로그인 제공자 화면의 '계정 선택' 단계에서만, 계정 후보가 하나일 때 클릭한다.
-    if not allowed_url(driver.current_url, KAKAO_AUTH_HOSTS):
+    # 카카오의 간편로그인 화면에서 저장된 계정 행 하나가 확인될 때만 선택한다.
+    url = driver.current_url
+    if not allowed_url(url, KAKAO_AUTH_HOSTS) or urlsplit(url).path.rstrip("/") != "/login/simple":
         return None
     if _visible_elements(driver, By.CSS_SELECTOR, "input[type='password']"):
         return None
-    headings = _visible_elements(driver, By.CSS_SELECTOR, "h1, h2, h3, [role='heading']")
+    headings = _visible_elements(
+        driver, By.CSS_SELECTOR, "h1, h2, h3, [role='heading'], strong, .tit_g"
+    )
     if not any(_compact(el.text) in ACCOUNT_CHOOSER_HEADINGS for el in headings):
         return None
-    controls = _visible_elements(driver, By.CSS_SELECTOR, "button, a, [role='button']")
-    accounts = [
-        el for el in controls if el.is_enabled()
-        and (el.get_dom_attribute("data-account-id") is not None or ACCOUNT_EMAIL.search(el.text))
-        and not any(label in _compact(el.text) for label in ("다른계정", "동의", "로그아웃", "계정삭제"))
-    ]
+    controls = _visible_elements(
+        driver, By.CSS_SELECTOR, "button, a, [role='button'], [role='link'], [tabindex='0']"
+    )
+    exclude = ("다른계정", "새로운계정", "동의", "로그아웃", "계정삭제", "계정제거", "삭제", "제거")
+    accounts = []
+    for el in controls:
+        # 인접한 × 삭제 버튼이 동일한 계정 ID나 aria-label을 갖더라도
+        # 계정 주소가 실제 행의 표시 텍스트에 들어 있는 경우만 선택한다.
+        if not el.is_enabled() or not ACCOUNT_EMAIL.search(el.text):
+            continue
+        label = _compact(" ".join((el.text, el.get_dom_attribute("aria-label") or "",
+                                   el.get_dom_attribute("title") or "")))
+        if not any(word in label for word in exclude):
+            accounts.append(el)
     return accounts[0] if len(accounts) == 1 else None
+
 
 
 def read_cafe_url(url, *, temporary_session=False, browser_factory=None,

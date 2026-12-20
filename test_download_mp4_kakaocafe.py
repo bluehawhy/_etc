@@ -14,6 +14,7 @@ ARTICLE = "https://cafe.daum.net/sample/board/123"
 FRAME = "https://cafe.daum.net/_c21_/bbs_read?datanum=123"
 PLAYER = "https://tv.kakao.com/embed/player/cliplink/123"
 LOGIN = "https://accounts.kakao.com/login"
+SIMPLE_LOGIN = "https://accounts.kakao.com/login/simple/?continue=synthetic"
 HTML = ('<div id="user_contents"><p>테스트 영상</p><div class="figure-video">'
         '<iframe src="//tv.kakao.com/embed/player/cliplink/123"></iframe></div></div>')
 
@@ -266,20 +267,23 @@ class ManualCafeLoginTests(unittest.TestCase):
         login_button.get_dom_attribute.return_value = None
         account = MagicMock(text="sample@kakao.example")
         account.get_dom_attribute.return_value = None
-        heading = MagicMock(text="카카오 계정을 선택해 주세요.")
+        add = MagicMock(text="새로운 계정으로 로그인")
+        remove = MagicMock(text="×")
+        remove.get_dom_attribute.return_value = "sample@kakao.example 계정 삭제"
+        heading = MagicMock(text="로그인할 카카오계정 선택")
 
         def get(url):
             driver.current_url = url
             driver.page_source = HTML if driver.get.call_count > 1 else ""
 
         def switch(handle):
-            driver.current_url = LOGIN if handle == "popup" else ARTICLE
+            driver.current_url = SIMPLE_LOGIN if handle == "popup" else ARTICLE
 
         def elements(kind, selector):
-            if driver.current_url == LOGIN:
+            if driver.current_url == SIMPLE_LOGIN:
                 if selector.startswith("h1"):
                     return [heading]
-                return [account] if selector.startswith("button") else []
+                return [account, add, remove] if selector.startswith("button") else []
             return [login_button] if selector.startswith("a,") else []
 
         driver.get.side_effect = get
@@ -293,14 +297,18 @@ class ManualCafeLoginTests(unittest.TestCase):
         self.assertEqual(result[0]["iframe_url"], PLAYER)
         login_button.click.assert_called_once()
         account.click.assert_called_once()
+        add.click.assert_not_called()
+        remove.click.assert_not_called()
         confirm.assert_not_called()
         driver.get_cookies.assert_not_called()
 
     def test_multiple_accounts_require_manual_choice(self):
         driver = self.browser()
-        driver.current_url = LOGIN
+        driver.current_url = SIMPLE_LOGIN
         first = MagicMock(text="first@kakao.example")
         second = MagicMock(text="second@kakao.example")
+        first.get_dom_attribute.return_value = None
+        second.get_dom_attribute.return_value = None
         heading = MagicMock(text="계정 선택")
         driver.find_elements.side_effect = lambda _, selector: (
             [heading] if selector.startswith("h1") else
@@ -312,7 +320,7 @@ class ManualCafeLoginTests(unittest.TestCase):
 
     def test_auth_form_and_other_sites_do_not_select_any_account(self):
         driver = self.browser()
-        driver.current_url = LOGIN
+        driver.current_url = SIMPLE_LOGIN
         driver.find_elements.return_value = [MagicMock()]
         self.assertIsNone(app._single_kakao_account(driver))
         driver.current_url = "https://accounts.kakao.com.example/login"
@@ -452,6 +460,13 @@ class ManualCafeLoginTests(unittest.TestCase):
         found = app._visible_cafe_videos(driver, app.DaumCafeExtractor(), snapshot, debug_dom=True)
         self.assertEqual(found[0]["iframe_url"], PLAYER)
         self.assertEqual(snapshot["documents"][0]["frame_checks"][0]["result"], "scanned")
+
+
+    def test_regular_login_path_never_selects_saved_account(self):
+        driver = self.browser()
+        driver.current_url = LOGIN
+        self.assertIsNone(app._single_kakao_account(driver))
+        driver.find_elements.assert_not_called()
 
 
 if __name__ == "__main__":
