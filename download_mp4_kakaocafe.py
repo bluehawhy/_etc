@@ -158,7 +158,71 @@ def cafe_page_kind(url):
     return "other"
 
 
-def _visible_cafe_videos(driver, extractor, snapshot=None):
+_DOM_TAGS = {
+    "article", "body", "button", "div", "embed", "figure", "figcaption", "iframe",
+    "main", "object", "p", "section", "source", "span", "video",
+}
+_DOM_CLASSES = {"figure-video", "video", "video-player", "kakao-tv", "kakaotv",
+                "player", "embed", "attachment", "media"}
+_DOM_IDS = {"cafe_main", "user_contents", "bbs_contents"}
+_DOM_ATTRIBUTES = {"src", "srcdoc", "poster", "data-src", "data-video-url", "data-url",
+                   "data-embed-url", "data-player", "data-video-id", "loading", "controls",
+                   "allowfullscreen", "sandbox", "type"}
+
+
+def _safe_dom_structure(soup, base):
+    """진단에 필요한 구조만 새로 만든다. 원문에서 문자열 값을 복사하지 않는다."""
+    groups = (
+        ".figure-video, video, source, embed, object, [data-video-url], [data-embed-url]",
+        "iframe",
+    )
+    candidates = []
+    seen = set()
+    for group in groups:
+        for el in soup.select(group):
+            if id(el) not in seen:
+                candidates.append(el)
+                seen.add(id(el))
+
+    def node_shape(node):
+        classes = set(node.get("class", []))
+        anchor = node.get("id") or node.get("name")
+        return {
+            "tag": node.name if node.name in _DOM_TAGS else "other",
+            "marker": anchor if anchor in _DOM_IDS else None,
+            "classes": sorted(classes & _DOM_CLASSES),
+            "other_class_count": len(classes - _DOM_CLASSES),
+        }
+
+    def source_kind(element):
+        raw = next((element.get(key) for key in ("src", "data-src", "data-video-url", "data-embed-url")
+                    if element.get(key)), "")
+        if not raw:
+            return "none"
+        try:
+            if urlsplit(raw).scheme in {"blob", "data"}:
+                return "inline"
+            resolved = urljoin(base, raw)
+        except ValueError:
+            return "other"
+        if allowed_url(resolved, PLAYER_HOSTS):
+            return "kakao_player"
+        if allowed_url(resolved, CAFE_HOSTS):
+            return "cafe"
+        return "other"
+
+    return {
+        "total": len(candidates),
+        "nodes": [{
+            **node_shape(el),
+            "ancestors": [node_shape(parent) for parent in list(el.parents)[:4]],
+            "attributes_present": sorted(set(el.attrs) & _DOM_ATTRIBUTES),
+            "source_kind": source_kind(el),
+        } for el in candidates[:20]],
+    }
+
+
+def _visible_cafe_videos(driver, extractor, snapshot=None, *, debug_dom=False):
     if snapshot is not None:
         snapshot.clear()
         snapshot.update(page=cafe_page_kind(driver.current_url), documents=[],
@@ -192,6 +256,7 @@ def _visible_cafe_videos(driver, extractor, snapshot=None):
                 ),
                 "parser_candidates": len(candidates),
                 "accepted_players": len(found),
+                **({"dom_structure": _safe_dom_structure(soup, base)} if debug_dom else {}),
             })
         return found
 
@@ -314,7 +379,7 @@ def _single_kakao_account(driver):
 
 
 def read_cafe_url(url, *, temporary_session=False, browser_factory=None,
-                  confirm=None, wait_seconds=10):
+                  confirm=None, wait_seconds=10, debug_dom=False):
     """카페에서 필요할 때만 로그인하고 최초 게시글에서 계속한다."""
     url = cafe_url(url)
     stage = "chrome_start"
@@ -323,7 +388,7 @@ def read_cafe_url(url, *, temporary_session=False, browser_factory=None,
     requires_login = object()
 
     def scan(driver):
-        found = _visible_cafe_videos(driver, extractor, snapshot)
+        found = _visible_cafe_videos(driver, extractor, snapshot, debug_dom=debug_dom)
         return requires_login if snapshot.get("page") == "login" else found
 
     try:
@@ -346,6 +411,8 @@ def read_cafe_url(url, *, temporary_session=False, browser_factory=None,
             outcome = requires_login
 
         if outcome is not requires_login:
+            if debug_dom:
+                diagnostic("initial_scan", **snapshot)
             return outcome
 
         stage = "login_window"
@@ -407,6 +474,8 @@ def read_cafe_url(url, *, temporary_session=False, browser_factory=None,
         outcome = WebDriverWait(browser, wait_seconds).until(scan)
         if outcome is requires_login:
             raise CafeLoginIncomplete()
+        if debug_dom:
+            diagnostic("confirmed_scan", **snapshot)
         return outcome
     except (WebDriverException, OSError, CafeLoginIncomplete) as exc:
         if not (stage == "initial_scan" and isinstance(exc, TimeoutException)):
@@ -588,9 +657,13 @@ def main(argv=None):
         "--temporary-session", action="store_true",
         help="URL 모드에서 기존 로그인 세션을 쓰지 않고 이번 실행의 세션도 보관하지 않습니다",
     )
+    parser.add_argument("--debug-dom", action="store_true",
+                        help="카페 본문에서 영상 주변의 안전한 DOM 구조만 로그에 추가합니다")
     args = parser.parse_args(argv)
     if args.temporary_session and not args.url:
         parser.error("--temporary-session에는 게시글 URL이 필요합니다.")
+    if args.debug_dom and not args.url:
+        parser.error("--debug-dom에는 게시글 URL이 필요합니다.")
     try:
         log_path, stream = open_diagnostic_log()
     except OSError:
@@ -613,7 +686,8 @@ def main(argv=None):
 def _run(args):
     if args.url:
         try:
-            videos = read_cafe_url(args.url, temporary_session=args.temporary_session)
+            videos = read_cafe_url(args.url, temporary_session=args.temporary_session,
+                                   **({"debug_dom": True} if args.debug_dom else {}))
         except CafeLoginIncomplete:
             print("카카오 로그인이 완료되지 않았습니다. Chrome에서 로그인을 마친 뒤 다시 실행해 주세요.")
             return 1

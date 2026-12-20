@@ -37,3 +37,11 @@ python -m unittest test_download_mp4_kakaocafe
 ## 실패 로그
 
 실행 폴더에 `download_mp4_kakaocafe_YYYYMMDD_HHMMSS_마이크로초.log`가 실행마다 생성됩니다. `[진단]` 줄에는 로그인 페이지 여부, 본문·프레임·영상 요소 개수, 플레이어 탐색 및 저장 단계가 기록됩니다. `initial_scan`은 첫 게시글 검사, `login_window`와 `account_selection`은 로그인 창과 계정 선택, `confirmed_scan`은 로그인 후 재검사입니다. 쿠키, 계정 정보, 게시글 본문, 영상 URL은 기록하지 않으며 `*.log`는 Git에서 제외됩니다.
+
+### 영상 구조를 더 자세히 확인하기
+
+```bash
+python download_mp4_kakaocafe.py --debug-dom '게시글 URL'
+```
+
+영상·iframe 후보 최대 20개에 대해 태그, 알려진 플레이어 클래스·본문 식별자, 상위 태그, 속성의 존재 여부와 주소 유형만 기록합니다. 그 외 클래스는 개수만 기록합니다. HTML·자바스크립트 원문, 속성값, 게시글 내용, 로그인 정보, 쿠키 및 토큰을 저장하지 않습니다. 로그인 화면에는 이 수집을 적용하지 않습니다.

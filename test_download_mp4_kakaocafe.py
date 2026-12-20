@@ -338,5 +338,56 @@ class ManualCafeLoginTests(unittest.TestCase):
         button.click.assert_not_called()
 
 
+    def test_debug_dom_is_opt_in_and_does_not_log_private_attribute_values(self):
+        html = ('<section id="user_contents"><div class="figure-video PRIVATE_CLASS">'
+                '<iframe src="https://tv.kakao.com/embed/player/cliplink/123?token=PRIVATE_TOKEN" '
+                'data-video-url="PRIVATE_URL" title="PRIVATE_ACCOUNT" '
+                'srcdoc="PRIVATE_SRCDOC" data-PRIVATE_ATTR="PRIVATE_VALUE"></iframe>'
+                '<script>let account = "PRIVATE_JS";</script>'
+                '<p>PRIVATE_POST</p></div></section>')
+        for debug in (False, True):
+            with self.subTest(debug=debug):
+                driver = self.browser(html)
+                snapshot = {}
+                found = app._visible_cafe_videos(driver, app.DaumCafeExtractor(), snapshot,
+                                                  debug_dom=debug)
+                self.assertEqual(len(found), 1)
+                row = snapshot["documents"][0]
+                self.assertEqual("dom_structure" in row, debug)
+                if debug:
+                    figure, iframe = row["dom_structure"]["nodes"]
+                    self.assertEqual(figure["classes"], ["figure-video"])
+                    self.assertEqual(figure["other_class_count"], 1)
+                    self.assertEqual(iframe["source_kind"], "kakao_player")
+                    self.assertEqual(iframe["attributes_present"], ["data-video-url", "src", "srcdoc"])
+                    self.assertEqual(iframe["ancestors"][1]["marker"], "user_contents")
+                self.assertNotIn("PRIVATE_", json.dumps(snapshot))
+
+    def test_debug_dom_reaches_url_mode_and_fails_without_url(self):
+        with patch.object(app, "read_cafe_url", side_effect=app.TimeoutException) as scan:
+            self.assertEqual(app.main(["--debug-dom", ARTICLE]), 1)
+            scan.assert_called_once_with(ARTICLE, temporary_session=False, debug_dom=True)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            app.main(["--debug-dom"])
+
+    def test_debug_dom_is_saved_in_failure_log_only_when_enabled(self):
+        html = ('<div id="user_contents"><video src="blob:PRIVATE_TOKEN"></video>'
+                '<a href="https://example.test/PRIVATE_PATH">PRIVATE_ACCOUNT</a></div>')
+        original = app.read_cafe_url
+        def fast_read(url, **kwargs):
+            return original(url, browser_factory=lambda **_: self.browser(html),
+                            wait_seconds=0, **kwargs)
+
+        with patch.object(app, "read_cafe_url", side_effect=fast_read):
+            self.assertEqual(app.main([ARTICLE]), 1)
+            self.assertEqual(app.main(["--debug-dom", ARTICLE]), 1)
+        base, debug = sorted(self.log_dir.glob("*.log"))
+        self.assertNotIn("dom_structure", base.read_text(encoding="utf-8"))
+        detailed = debug.read_text(encoding="utf-8")
+        self.assertIn('"dom_structure"', detailed)
+        self.assertIn('"source_kind": "inline"', detailed)
+        self.assertNotIn("PRIVATE_", detailed)
+
+
 if __name__ == "__main__":
     unittest.main()
