@@ -1,13 +1,20 @@
+import argparse
 import json
 import re
 import subprocess
 import time
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 import requests
 import pyperclip
 from bs4 import BeautifulSoup
 
 from selenium import webdriver
+from selenium.common.exceptions import (
+    NoSuchFrameException, StaleElementReferenceException, TimeoutException, WebDriverException,
+)
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
 from webdriver_manager.chrome import ChromeDriverManager
@@ -64,6 +71,98 @@ class DaumCafeExtractor:
             })
 
         return video_list
+
+
+CAFE_HOSTS = {"cafe.daum.net", "m.cafe.daum.net"}
+PLAYER_HOSTS = {"tv.kakao.com", "play-tv.kakao.com", "videofarm.daum.net", "tvpot.daum.net"}
+
+
+def allowed_url(url, hosts):
+    """카페 또는 동영상 호스트의 HTTPS 주소만 받아들인다."""
+    try:
+        parts = urlsplit(url)
+        return (
+            parts.scheme == "https" and parts.hostname in hosts
+            and parts.username is None and parts.password is None
+            and parts.port in (None, 443)
+        )
+    except ValueError:
+        return False
+
+
+def cafe_url(value):
+    if not allowed_url(value, CAFE_HOSTS) or urlsplit(value).path in ("", "/"):
+        raise argparse.ArgumentTypeError("다음 카페 게시글의 HTTPS 주소를 입력해 주세요.")
+    return value
+
+
+def new_cafe_browser():
+    """기본 Chrome 프로필과 분리된 임시 창에서만 직접 로그인한다."""
+    options = Options()
+    options.page_load_strategy = "eager"
+    options.add_experimental_option("prefs", {
+        "credentials_enable_service": False,
+        "profile.password_manager_enabled": False,
+    })
+    return webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
+
+
+def _visible_cafe_videos(driver, extractor):
+    if not allowed_url(driver.current_url, CAFE_HOSTS):
+        return []
+
+    def extract_document():
+        # 상대 iframe 주소는 게시글 또는 본문 프레임 기준으로 해석한다.
+        base = driver.execute_script("return document.baseURI;")
+        found = []
+        for item in extractor.extract_videos_with_titles(driver.page_source):
+            player = urljoin(base, item["iframe_url"])
+            if allowed_url(player, PLAYER_HOSTS):
+                found.append({**item, "index": len(found) + 1, "iframe_url": player})
+        return found
+
+    driver.switch_to.default_content()
+    found = extract_document()
+    if found:
+        return found
+    for frame in driver.find_elements(By.CSS_SELECTOR, "iframe#cafe_main, iframe[name='cafe_main']"):
+        try:
+            driver.switch_to.frame(frame)
+            if not allowed_url(driver.execute_script("return location.href;"), CAFE_HOSTS):
+                continue
+            found = extract_document()
+            if found:
+                return found
+        except (NoSuchFrameException, StaleElementReferenceException):
+            # 카페가 본문 프레임을 교체 중이면 다음 대기 주기에 다시 확인한다.
+            continue
+        finally:
+            driver.switch_to.default_content()
+    return []
+
+
+def read_cafe_url(url, *, browser_factory=None, confirm=None, wait_seconds=10):
+    """사용자 로그인 후 대상 글을 읽고 카페 브라우저를 닫는다."""
+    url = cafe_url(url)
+    browser = (browser_factory or new_cafe_browser)()
+    try:
+        browser.set_page_load_timeout(30)
+        original_tab = browser.current_window_handle
+        browser.get(url)
+        (confirm or input)(
+            "열린 Chrome에서 필요하면 직접 로그인하고 게시글을 확인하세요. "
+            "준비가 되면 이 터미널에서 Enter: "
+        )
+        browser.switch_to.window(original_tab)
+        # 로그인 후 다른 페이지에 있다면 같은 세션으로 원래 글을 다시 연다.
+        if browser.current_url != url:
+            browser.get(url)
+        extractor = DaumCafeExtractor()
+        return WebDriverWait(browser, wait_seconds).until(
+            lambda driver: _visible_cafe_videos(driver, extractor)
+        )
+    finally:
+        browser.quit()
 
 
 # ==============================================================================
@@ -223,50 +322,52 @@ class KakaoMpdDownloader:
 # ==============================================================================
 # 메인 실행 로직
 # ==============================================================================
-if __name__ == "__main__":
-    print("📋 클립보드에 복사된 HTML을 분석합니다...")
-    html_data = pyperclip.paste()
-
-    # 1. HTML 추출
-    extractor = DaumCafeExtractor()
-    videos = extractor.extract_videos_with_titles(html_data)
-
-    if not videos:
-        print("\n⚠️ 추출된 동영상이 없습니다. 카페 HTML을 복사(Ctrl+C)했는지 확인해주세요!")
-    else:
-        print(f"\n✅ 총 {len(videos)}개의 동영상을 찾았습니다. 다운로드를 시작하겠습니다.\n")
-        
-        # 2. Selenium 탐색기 초기화
-        finder = MpdUrlFinder()
-
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="다음 카페 게시글 영상 저장")
+    parser.add_argument(
+        "url", nargs="?", type=cafe_url,
+        help="다음 카페 게시글 URL (생략하면 클립보드의 본문 HTML을 읽습니다)",
+    )
+    args = parser.parse_args(argv)
+    if args.url:
         try:
-            for item in videos:
-                idx = item['index']
-                title = item['title']
-                iframe_url = item['iframe_url']
-                output_filename = f"{title}.mp4"
+            videos = read_cafe_url(args.url)
+        except TimeoutException:
+            print("게시글 또는 지원되는 영상이 확인되지 않았습니다. 로그인, 게시글 권한, 영상 포함 여부를 확인해 주세요.")
+            return 1
+        except (EOFError, KeyboardInterrupt):
+            print("취소했습니다.")
+            return 1
+        except WebDriverException:
+            print("Chrome 연결에 실패했습니다. Chrome 설치와 로그인 창 상태를 확인해 주세요.")
+            return 1
+    else:
+        print("📋 클립보드에 복사된 HTML을 분석합니다...")
+        videos = DaumCafeExtractor().extract_videos_with_titles(pyperclip.paste())
+        if not videos:
+            print("추출된 동영상이 없습니다. 카페 본문 HTML이 복사됐는지 확인해 주세요.")
+            return 1
 
-                print("=" * 70)
-                print(f"[{idx}/{len(videos)}] 제목: {title}")
-                print(f"🎬 파일명: {output_filename}")
+    print(f"\n총 {len(videos)}개의 동영상을 찾았습니다.")
+    # 카페 로그인 쿠키는 읽거나 내보내지 않는다. 기존 재생기용 세션은 별도로 시작한다.
+    finder = MpdUrlFinder()
+    saved = 0
+    try:
+        for item in videos:
+            title = item["title"]
+            output_filename = f"{title}.mp4"
+            print(f"[{item['index']}/{len(videos)}] {output_filename}")
+            mpd_url, headers, cookies = finder.find_mpd_url(item["iframe_url"])
+            if not mpd_url:
+                print("MPD URL을 찾지 못했습니다. 다음 영상으로 넘어갑니다.")
+                continue
+            downloader = KakaoMpdDownloader(mpd_url, headers, cookies, output_filename)
+            saved += bool(downloader.download())
+    finally:
+        finder.close()
+    print(f"저장 결과: {saved}/{len(videos)}개")
+    return 0 if saved == len(videos) else 1
 
-                # 3. Selenium으로 MPD 스트리밍 주소 파싱
-                mpd_url, headers, cookies = finder.find_mpd_url(iframe_url)
 
-                if not mpd_url:
-                    print("  ❌ MPD URL을 찾는 데 실패했습니다. 다음 영상으로 넘어갑니다.")
-                    continue
-
-                # 4. m4s 분할 파일 다운로드 및 FFmpeg mp4 변환 실행
-                downloader = KakaoMpdDownloader(
-                    mpd_url=mpd_url,
-                    headers=headers,
-                    cookies=cookies,
-                    output_filename=output_filename
-                )
-                downloader.download()
-
-        finally:
-            finder.close()
-
-        print("🎉 모든 동영상 작업이 종료되었습니다!")
+if __name__ == "__main__":
+    raise SystemExit(main())
