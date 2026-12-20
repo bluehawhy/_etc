@@ -173,13 +173,13 @@ _DOM_ATTRIBUTES = {"src", "srcdoc", "poster", "data-src", "data-video-url", "dat
 def _safe_dom_structure(soup, base):
     """진단에 필요한 구조만 새로 만든다. 원문에서 문자열 값을 복사하지 않는다."""
     groups = (
-        ".figure-video, video, source, embed, object, [data-video-url], [data-embed-url]",
-        "iframe",
+        soup.select(".figure-video, video, source, embed, object, [data-video-url], [data-embed-url]"),
+        soup.find_all("iframe"),
     )
     candidates = []
     seen = set()
     for group in groups:
-        for el in soup.select(group):
+        for el in group:
             if id(el) not in seen:
                 candidates.append(el)
                 seen.add(id(el))
@@ -218,6 +218,7 @@ def _safe_dom_structure(soup, base):
             "ancestors": [node_shape(parent) for parent in list(el.parents)[:4]],
             "attributes_present": sorted(set(el.attrs) & _DOM_ATTRIBUTES),
             "source_kind": source_kind(el),
+            "inert_container": next((p.name for p in el.parents if p.name in {"noscript", "template"}), None),
         } for el in candidates[:20]],
     }
 
@@ -247,7 +248,7 @@ def _visible_cafe_videos(driver, extractor, snapshot=None, *, debug_dom=False):
                 "body": bool(soup.select_one("#user_contents, #bbs_contents")),
                 "figure_video": len(figures),
                 "video_tags": len(soup.select("video")),
-                "iframes": len(soup.select("iframe")),
+                "iframes": len(soup.find_all("iframe")),
                 "lazy_iframes": len(soup.select("iframe[data-src]")),
                 "player_iframes": sum(
                     allowed_url(urljoin(base, f.get("src") or f.get("data-src") or ""),
@@ -258,21 +259,29 @@ def _visible_cafe_videos(driver, extractor, snapshot=None, *, debug_dom=False):
                 "accepted_players": len(found),
                 **({"dom_structure": _safe_dom_structure(soup, base)} if debug_dom else {}),
             })
-        return found
+        return found, base
 
     remaining_frames = 12
 
     def visit(location, depth):
         nonlocal remaining_frames
-        found = extract_document(location)
+        found, base = extract_document(location)
         if found or depth >= 3 or remaining_frames <= 0:
             return found
         frames = driver.find_elements(By.CSS_SELECTOR, "iframe")
+        details = None
+        if snapshot is not None and debug_dom:
+            details = snapshot["documents"][-1]
+            details["live_iframes"] = len(frames)
+            details["frame_checks"] = []
         for index, frame in enumerate(frames, 1):
             if remaining_frames <= 0:
                 break
             remaining_frames -= 1
             entered = False
+            check = {"index": index}
+            if details is not None:
+                details["frame_checks"].append(check)
             try:
                 named = (frame.get_dom_attribute("id") == "cafe_main" or
                          frame.get_dom_attribute("name") == "cafe_main")
@@ -280,17 +289,27 @@ def _visible_cafe_videos(driver, extractor, snapshot=None, *, debug_dom=False):
                     snapshot["body_frames"] += 1
                 # Selenium resolves the src property to an absolute URL.
                 src = frame.get_property("src") or ""
+                if not src:
+                    declared = frame.get_dom_attribute("src")
+                    if declared:
+                        src = urljoin(base, declared)
+                check["declared"] = "none" if not src else cafe_page_kind(src)
                 if not allowed_url(src, CAFE_HOSTS) and not (named and not src):
+                    check["result"] = "source_not_cafe" if src else "source_missing"
                     if snapshot is not None:
                         snapshot["skipped_frames"] += 1
                     continue
                 driver.switch_to.frame(frame)
                 entered = True
                 # A declared Cafe URL can redirect: do not read the new origin's DOM.
-                if not allowed_url(driver.execute_script("return location.href;"), CAFE_HOSTS):
+                active = driver.execute_script("return location.href;")
+                check["active"] = "blank" if active == "about:blank" else cafe_page_kind(active)
+                if not allowed_url(active, CAFE_HOSTS):
+                    check["result"] = "not_loaded" if active == "about:blank" else "navigated_away"
                     if snapshot is not None:
                         snapshot["skipped_frames"] += 1
                     continue
+                check["result"] = "scanned"
                 if snapshot is not None:
                     snapshot["cafe_frames"] += 1
                 label = "cafe_main" if named else f"iframe[{index}]"
@@ -298,6 +317,7 @@ def _visible_cafe_videos(driver, extractor, snapshot=None, *, debug_dom=False):
                 if found:
                     return found
             except (NoSuchFrameException, StaleElementReferenceException):
+                check["result"] = "frame_replaced"
                 if snapshot is not None:
                     snapshot["skipped_frames"] += 1
             finally:

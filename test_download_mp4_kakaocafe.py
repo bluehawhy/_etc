@@ -421,5 +421,38 @@ class ManualCafeLoginTests(unittest.TestCase):
         self.assertEqual(len(snapshot["documents"]), 1)
 
 
+    def test_debug_distinguishes_template_iframe_from_live_iframe(self):
+        html = ('<template><iframe src="' + FRAME + '"></iframe></template>'
+                '<iframe src="https://third.example/PRIVATE_TOKEN"></iframe>')
+        driver = self.browser(html)
+        actual = MagicMock()
+        actual.get_dom_attribute.return_value = None
+        actual.get_property.return_value = "https://third.example/PRIVATE_TOKEN"
+        driver.find_elements.return_value = [actual]
+        snapshot = {}
+        self.assertEqual(app._visible_cafe_videos(driver, app.DaumCafeExtractor(), snapshot,
+                                                  debug_dom=True), [])
+        document = snapshot["documents"][0]
+        self.assertEqual(document["iframes"], 2)
+        self.assertEqual(document["live_iframes"], 1)
+        self.assertEqual(document["dom_structure"]["nodes"][0]["inert_container"], "template")
+        self.assertEqual(document["frame_checks"][0]["result"], "source_not_cafe")
+        self.assertNotIn("PRIVATE_TOKEN", json.dumps(snapshot))
+        driver.switch_to.frame.assert_not_called()
+
+    def test_frame_uses_declared_cafe_src_if_browser_property_is_empty(self):
+        driver = self.browser('<iframe src="/_c21_/bbs_read?datanum=123"></iframe>')
+        frame = MagicMock()
+        frame.get_dom_attribute.side_effect = lambda key: "/_c21_/bbs_read?datanum=123" if key == "src" else None
+        frame.get_property.return_value = ""
+        driver.find_elements.return_value = [frame]
+        driver.switch_to.frame.side_effect = lambda _: setattr(driver, "page_source", HTML)
+        driver.execute_script.side_effect = [ARTICLE, FRAME, FRAME]
+        snapshot = {}
+        found = app._visible_cafe_videos(driver, app.DaumCafeExtractor(), snapshot, debug_dom=True)
+        self.assertEqual(found[0]["iframe_url"], PLAYER)
+        self.assertEqual(snapshot["documents"][0]["frame_checks"][0]["result"], "scanned")
+
+
 if __name__ == "__main__":
     unittest.main()
