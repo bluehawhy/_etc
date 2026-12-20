@@ -534,5 +534,20 @@ class ManualCafeLoginTests(unittest.TestCase):
         self.assertEqual(driver.find_elements.call_count, 2)
 
 
+    def test_video_address_diagnostics_reveal_only_public_host_and_format(self):
+        raw = ('<div class="figure-video" data-video-url="//secret-subdomain.daumcdn.net/private-id.m3u8?token=secret">'
+               '<iframe src="http://kakaotv.daum.net/embed/player/cliplink/private-id?token=secret#private"></iframe>'
+               '</div>')
+        rows = app._video_address_diagnostics(app.BeautifulSoup(raw, "html.parser"), ARTICLE)
+        self.assertEqual(rows[0]["iframe_src"], {
+            "scheme": "http", "family": "daum.net", "host": "kakaotv.daum.net",
+            "route_kind": "embedded_player", "accepted": False,
+        })
+        self.assertEqual(rows[0]["data_video_url"]["route_kind"], "hls")
+        self.assertIsNone(rows[0]["data_video_url"]["host"])
+        self.assertNotIn("private-id", json.dumps(rows))
+        self.assertNotIn("secret", json.dumps(rows))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -171,6 +171,53 @@ _DOM_ATTRIBUTES = {"src", "srcdoc", "poster", "data-src", "data-video-url", "dat
                    "allowfullscreen", "sandbox", "type"}
 
 
+# Public names used only in diagnostics; this does not expand the download allowlist.
+_DIAG_VIDEO_HOSTS = PLAYER_HOSTS | {
+    "kakaotv.daum.net", "play-tv.daum.net", "player.daum.net", "video.daum.net",
+    "vod.daum.net", "tv.daum.net", "www.youtube.com", "www.youtube-nocookie.com",
+    "player.vimeo.com", "tv.naver.com", "serviceapi.nmv.naver.com",
+}
+_DIAG_VIDEO_FAMILIES = ("daum.net", "daumcdn.net", "kakao.com", "kakaocdn.net",
+                        "youtube.com", "vimeo.com", "naver.com", "kakao.tv")
+
+
+def _safe_video_address(raw, base):
+    # Never include credentials, clip IDs, URL path/query/fragment, or unknown hostnames.
+    try:
+        url = urljoin(base, raw)
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        if parsed.username is not None or parsed.password is not None:
+            return {"kind": "embedded_credentials"}
+        if parsed.scheme not in {"http", "https"} or not host:
+            return {"kind": parsed.scheme if parsed.scheme in {"blob", "data"} else "not_http"}
+        family = next((root for root in _DIAG_VIDEO_FAMILIES
+                       if host == root or host.endswith("." + root)), "other")
+        path = parsed.path.lower()
+        route = ("embedded_player" if path.startswith("/embed/") else
+                 "hls" if path.endswith(".m3u8") else
+                 "dash" if path.endswith(".mpd") else
+                 "mp4" if path.endswith(".mp4") else "other")
+        return {"scheme": parsed.scheme, "family": family,
+                "host": host if host in _DIAG_VIDEO_HOSTS else None, "route_kind": route,
+                "accepted": allowed_url(url, PLAYER_HOSTS)}
+    except ValueError:
+        return {"kind": "invalid_url"}
+
+
+def _video_address_diagnostics(soup, base):
+    rows = []
+    for figure in soup.select(".figure-video")[:20]:
+        addresses = {}
+        iframe = figure.find("iframe")
+        for key, value in (("iframe_src", iframe.get("src") if iframe else None),
+                           ("data_video_url", figure.get("data-video-url"))):
+            if value:
+                addresses[key] = _safe_video_address(value, base)
+        rows.append(addresses)
+    return rows
+
+
 def _safe_dom_structure(soup, base):
     """진단에 필요한 구조만 새로 만든다. 원문에서 문자열 값을 복사하지 않는다."""
     groups = (
@@ -337,7 +384,8 @@ def _visible_cafe_videos(driver, extractor, snapshot=None, *, debug_dom=False):
                 "parser_candidates": len(candidates),
                 "accepted_players": len(found),
                 **({"dom_structure": _safe_dom_structure(soup, base),
-                    "masked_html": _masked_html(soup)} if debug_dom else {}),
+                    "masked_html": _masked_html(soup),
+                    "video_addresses": _video_address_diagnostics(soup, base)} if debug_dom else {}),
             })
         return found, base
 
