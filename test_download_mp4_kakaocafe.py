@@ -1,4 +1,6 @@
 import argparse
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -34,6 +36,10 @@ class ManualCafeLoginTests(unittest.TestCase):
 
     def test_login_confirmation_before_lookup_and_return_to_article(self):
         driver = self.browser()
+        def open_or_redirect(url):
+            driver.current_url = LOGIN if driver.get.call_count == 1 else url
+
+        driver.get.side_effect = open_or_redirect
 
         def user_signs_in(prompt):
             self.assertIn("직접 로그인", prompt)
@@ -41,7 +47,7 @@ class ManualCafeLoginTests(unittest.TestCase):
             driver.execute_script.assert_not_called()
             driver.current_url = LOGIN
 
-        videos = app.read_cafe_url(ARTICLE, browser_factory=lambda: driver,
+        videos = app.read_cafe_url(ARTICLE, browser_factory=lambda **_: driver,
                                    confirm=user_signs_in, wait_seconds=0)
         self.assertEqual(videos, [{"index": 1, "title": "테스트 영상", "iframe_url": PLAYER}])
         self.assertEqual([c.args for c in driver.get.call_args_list], [(ARTICLE,), (ARTICLE,)])
@@ -69,11 +75,65 @@ class ManualCafeLoginTests(unittest.TestCase):
         driver.execute_script.assert_not_called()
 
     def test_login_window_closes_on_cancel(self):
-        driver = self.browser()
+        driver = self.browser("")
         with self.assertRaises(KeyboardInterrupt):
-            app.read_cafe_url(ARTICLE, browser_factory=lambda: driver,
-                              confirm=MagicMock(side_effect=KeyboardInterrupt))
+            app.read_cafe_url(ARTICLE, browser_factory=lambda **_: driver,
+                              confirm=MagicMock(side_effect=KeyboardInterrupt),
+                              wait_seconds=0)
         driver.quit.assert_called_once()
+
+    def test_reused_login_skips_prompt(self):
+        driver = self.browser()
+        confirm = MagicMock()
+        found = app.read_cafe_url(ARTICLE, browser_factory=lambda **_: driver,
+                                  confirm=confirm, wait_seconds=0)
+        self.assertEqual(found[0]["iframe_url"], PLAYER)
+        confirm.assert_not_called()
+        driver.get.assert_called_once_with(ARTICLE)
+        driver.get_cookies.assert_not_called()
+        driver.quit.assert_called_once()
+
+    def test_profile_path_is_stable_and_private(self):
+        with TemporaryDirectory() as directory:
+            profile = Path(directory) / "cafe"
+            with patch.object(app, "CAFE_PROFILE_PATH", profile), \
+                 patch.object(app.webdriver, "Chrome") as chrome, \
+                 patch.object(app.ChromeDriverManager, "install", return_value="chromedriver"):
+                app.new_cafe_browser()
+                app.new_cafe_browser()
+                for call in chrome.call_args_list:
+                    options = call.kwargs["options"]
+                    self.assertIn(f"--user-data-dir={profile}", options.arguments)
+                    self.assertFalse(options.experimental_options["prefs"]["credentials_enable_service"])
+                    self.assertFalse(options.experimental_options["prefs"]["profile.password_manager_enabled"])
+                self.assertEqual(profile.stat().st_mode & 0o777, 0o700)
+
+    def test_temporary_session_does_not_touch_profile(self):
+        with TemporaryDirectory() as directory:
+            profile = Path(directory) / "cafe"
+            with patch.object(app, "CAFE_PROFILE_PATH", profile), \
+                 patch.object(app.webdriver, "Chrome") as chrome, \
+                 patch.object(app.ChromeDriverManager, "install", return_value="chromedriver"):
+                app.new_cafe_browser(temporary_session=True)
+                self.assertFalse(profile.exists())
+                self.assertFalse(any(a.startswith("--user-data-dir=")
+                                     for a in chrome.call_args.kwargs["options"].arguments))
+
+    def test_symlink_profile_is_rejected_before_chrome_launch(self):
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "target"
+            target.mkdir()
+            link = Path(directory) / "cafe"
+            link.symlink_to(target, target_is_directory=True)
+            with patch.object(app, "CAFE_PROFILE_PATH", link), \
+                 patch.object(app.webdriver, "Chrome") as chrome, self.assertRaises(OSError):
+                app.new_cafe_browser()
+            chrome.assert_not_called()
+
+    def test_cli_passes_temporary_session_flag(self):
+        with patch.object(app, "read_cafe_url", side_effect=app.TimeoutException) as read:
+            self.assertEqual(app.main(["--temporary-session", ARTICLE]), 1)
+            read.assert_called_once_with(ARTICLE, temporary_session=True)
 
     def test_url_mode_does_not_read_clipboard(self):
         with patch.object(app, "read_cafe_url", side_effect=app.TimeoutException), \

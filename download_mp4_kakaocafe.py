@@ -4,6 +4,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
+import stat
 from urllib.parse import urljoin, urlsplit
 import requests
 import pyperclip
@@ -74,6 +75,7 @@ class DaumCafeExtractor:
 
 
 CAFE_HOSTS = {"cafe.daum.net", "m.cafe.daum.net"}
+CAFE_PROFILE_PATH = Path.home() / ".daum-cafe-video-chrome"
 PLAYER_HOSTS = {"tv.kakao.com", "play-tv.kakao.com", "videofarm.daum.net", "tvpot.daum.net"}
 
 
@@ -96,10 +98,17 @@ def cafe_url(value):
     return value
 
 
-def new_cafe_browser():
-    """기본 Chrome 프로필과 분리된 임시 창에서만 직접 로그인한다."""
+def new_cafe_browser(*, temporary_session=False):
+    """카페 로그인만 전용 Chrome 프로필에서 유지한다."""
     options = Options()
     options.page_load_strategy = "eager"
+    if not temporary_session:
+        profile = CAFE_PROFILE_PATH
+        profile.mkdir(mode=0o700, exist_ok=True)
+        if not stat.S_ISDIR(profile.lstat().st_mode):
+            raise OSError("카페 Chrome 프로필 경로가 안전한 디렉터리가 아닙니다.")
+        profile.chmod(0o700)
+        options.add_argument(f"--user-data-dir={profile}")
     options.add_experimental_option("prefs", {
         "credentials_enable_service": False,
         "profile.password_manager_enabled": False,
@@ -141,14 +150,23 @@ def _visible_cafe_videos(driver, extractor):
     return []
 
 
-def read_cafe_url(url, *, browser_factory=None, confirm=None, wait_seconds=10):
-    """사용자 로그인 후 대상 글을 읽고 카페 브라우저를 닫는다."""
+def read_cafe_url(url, *, temporary_session=False, browser_factory=None,
+                  confirm=None, wait_seconds=10):
+    """기존 세션으로 읽고, 필요할 때만 사용자에게 로그인을 맡긴다."""
     url = cafe_url(url)
-    browser = (browser_factory or new_cafe_browser)()
+    browser = (browser_factory or new_cafe_browser)(temporary_session=temporary_session)
     try:
         browser.set_page_load_timeout(30)
         original_tab = browser.current_window_handle
         browser.get(url)
+        extractor = DaumCafeExtractor()
+        if allowed_url(browser.current_url, CAFE_HOSTS):
+            try:
+                return WebDriverWait(browser, min(3, wait_seconds)).until(
+                    lambda driver: _visible_cafe_videos(driver, extractor)
+                )
+            except TimeoutException:
+                pass
         (confirm or input)(
             "열린 Chrome에서 필요하면 직접 로그인하고 게시글을 확인하세요. "
             "준비가 되면 이 터미널에서 Enter: "
@@ -157,7 +175,6 @@ def read_cafe_url(url, *, browser_factory=None, confirm=None, wait_seconds=10):
         # 로그인 후 다른 페이지에 있다면 같은 세션으로 원래 글을 다시 연다.
         if browser.current_url != url:
             browser.get(url)
-        extractor = DaumCafeExtractor()
         return WebDriverWait(browser, wait_seconds).until(
             lambda driver: _visible_cafe_videos(driver, extractor)
         )
@@ -328,10 +345,16 @@ def main(argv=None):
         "url", nargs="?", type=cafe_url,
         help="다음 카페 게시글 URL (생략하면 클립보드의 본문 HTML을 읽습니다)",
     )
+    parser.add_argument(
+        "--temporary-session", action="store_true",
+        help="URL 모드에서 기존 로그인 세션을 쓰지 않고 이번 실행의 세션도 보관하지 않습니다",
+    )
     args = parser.parse_args(argv)
+    if args.temporary_session and not args.url:
+        parser.error("--temporary-session에는 게시글 URL이 필요합니다.")
     if args.url:
         try:
-            videos = read_cafe_url(args.url)
+            videos = read_cafe_url(args.url, temporary_session=args.temporary_session)
         except TimeoutException:
             print("게시글 또는 지원되는 영상이 확인되지 않았습니다. 로그인, 게시글 권한, 영상 포함 여부를 확인해 주세요.")
             return 1
@@ -339,7 +362,10 @@ def main(argv=None):
             print("취소했습니다.")
             return 1
         except WebDriverException:
-            print("Chrome 연결에 실패했습니다. Chrome 설치와 로그인 창 상태를 확인해 주세요.")
+            print("Chrome 연결에 실패했습니다. Chrome 설치와 다른 카페 도구 실행 여부를 확인해 주세요.")
+            return 1
+        except OSError:
+            print("카페 Chrome 프로필을 열 수 없습니다. 홈 디렉터리 권한을 확인해 주세요.")
             return 1
     else:
         print("📋 클립보드에 복사된 HTML을 분석합니다...")
