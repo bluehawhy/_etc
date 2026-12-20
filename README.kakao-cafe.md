@@ -51,3 +51,5 @@ python download_mp4_kakaocafe.py --debug-dom '게시글 URL'
 중첩 프레임 문제가 있으면 `--debug-dom` 로그의 `live_iframes`를 HTML의 `iframes` 수와 비교하세요. `frame_checks`에는 외부 주소, 이동 중, 프레임 교체, 검사 완료 등 실제 처리 결과가 주소 원문 없이 기록됩니다.
 
 `video_addresses`에는 후보별 iframe과 게시글 속성의 주소 형식, 제작사 도메인 범주, 알려진 공개 호스트 이름과 기존 허용 여부만 나옵니다. 전체 주소나 영상 ID는 남기지 않습니다.
+
+다음 카페의 `https://kakaotv.daum.net/embed/…` 삽입형 재생기도 인식합니다. 재생기 인식과 영상 저장 성공 여부는 별도이며, 사이트가 제공하지 않는 접근 권한을 우회하지 않습니다.

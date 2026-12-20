@@ -549,5 +549,29 @@ class ManualCafeLoginTests(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(rows))
 
 
+    def test_four_daum_embeds_from_signed_in_article_pass_player_filter(self):
+        cafe_player = "https://kakaotv.daum.net/embed/player/cliplink/"
+        sources = [cafe_player + f"fixture-{i}" for i in range(4)]
+        html = '<div id="user_contents">' + "".join(
+            '<div class="figure-video" data-video-url="' + url + '">'
+            '<iframe src="' + url + '"></iframe></div>' for url in sources
+        ) + '</div>'
+        driver = self.browser(html)
+        snapshot = {}
+        found = app._visible_cafe_videos(driver, app.DaumCafeExtractor(), snapshot, debug_dom=True)
+        self.assertEqual([item["iframe_url"] for item in found], sources)
+        self.assertEqual(snapshot["documents"][0]["accepted_players"], 4)
+        self.assertTrue(all(row["iframe_src"]["accepted"]
+                            for row in snapshot["documents"][0]["video_addresses"]))
+
+    def test_daum_player_does_not_allow_unrelated_urls(self):
+        for address in ("http://kakaotv.daum.net/embed/player/cliplink/example",
+                        "https://kakaotv.daum.net/login",
+                        "https://kakaotv.daum.net.other.example/embed/player/cliplink/example",
+                        "https://user@kakaotv.daum.net/embed/player/cliplink/example"):
+            with self.subTest(address=address):
+                self.assertFalse(app.player_url_allowed(address))
+
+
 if __name__ == "__main__":
     unittest.main()

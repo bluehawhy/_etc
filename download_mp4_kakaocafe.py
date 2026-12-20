@@ -83,7 +83,8 @@ CAFE_HOSTS = {"cafe.daum.net", "m.cafe.daum.net"}
 KAKAO_AUTH_HOSTS = {"accounts.kakao.com"}
 CAFE_AUTH_HOSTS = KAKAO_AUTH_HOSTS | {"logins.daum.net", "login.daum.net"}
 CAFE_PROFILE_PATH = Path.home() / ".daum-cafe-video-chrome"
-PLAYER_HOSTS = {"tv.kakao.com", "play-tv.kakao.com", "videofarm.daum.net", "tvpot.daum.net"}
+PLAYER_HOSTS = {"tv.kakao.com", "play-tv.kakao.com", "videofarm.daum.net", "tvpot.daum.net",
+                "kakaotv.daum.net"}
 
 
 def allowed_url(url, hosts):
@@ -97,6 +98,14 @@ def allowed_url(url, hosts):
         )
     except ValueError:
         return False
+
+
+def player_url_allowed(url):
+    if not allowed_url(url, PLAYER_HOSTS):
+        return False
+    parts = urlsplit(url)
+    # Daum Cafe now embeds the player on this exact host. Don't allow unrelated paths.
+    return parts.hostname != "kakaotv.daum.net" or parts.path.startswith("/embed/")
 
 
 def cafe_url(value):
@@ -200,7 +209,7 @@ def _safe_video_address(raw, base):
                  "mp4" if path.endswith(".mp4") else "other")
         return {"scheme": parsed.scheme, "family": family,
                 "host": host if host in _DIAG_VIDEO_HOSTS else None, "route_kind": route,
-                "accepted": allowed_url(url, PLAYER_HOSTS)}
+                "accepted": player_url_allowed(url)}
     except ValueError:
         return {"kind": "invalid_url"}
 
@@ -253,7 +262,7 @@ def _safe_dom_structure(soup, base):
             resolved = urljoin(base, raw)
         except ValueError:
             return "other"
-        if allowed_url(resolved, PLAYER_HOSTS):
+        if player_url_allowed(resolved):
             return "kakao_player"
         if allowed_url(resolved, CAFE_HOSTS):
             return "cafe"
@@ -364,7 +373,7 @@ def _visible_cafe_videos(driver, extractor, snapshot=None, *, debug_dom=False):
         found = []
         for item in candidates:
             player = urljoin(base, item["iframe_url"])
-            if allowed_url(player, PLAYER_HOSTS):
+            if player_url_allowed(player):
                 found.append({**item, "index": len(found) + 1, "iframe_url": player})
         if snapshot is not None:
             soup = BeautifulSoup(html, "html.parser")
@@ -377,8 +386,7 @@ def _visible_cafe_videos(driver, extractor, snapshot=None, *, debug_dom=False):
                 "iframes": len(soup.find_all("iframe")),
                 "lazy_iframes": len(soup.select("iframe[data-src]")),
                 "player_iframes": sum(
-                    allowed_url(urljoin(base, f.get("src") or f.get("data-src") or ""),
-                                PLAYER_HOSTS)
+                    player_url_allowed(urljoin(base, f.get("src") or f.get("data-src") or ""))
                     for f in soup.select("iframe")
                 ),
                 "parser_candidates": len(candidates),
