@@ -81,7 +81,10 @@ class ManualCafeLoginTests(unittest.TestCase):
 
     def test_cafe_body_frame_is_supported(self):
         driver = self.browser("")
-        driver.find_elements.return_value = ["body frame"]
+        frame = MagicMock()
+        frame.get_dom_attribute.return_value = "cafe_main"
+        frame.get_property.return_value = FRAME
+        driver.find_elements.return_value = [frame]
         driver.switch_to.default_content.side_effect = lambda: setattr(driver, "page_source", "")
         driver.switch_to.frame.side_effect = lambda _: setattr(driver, "page_source", HTML)
         driver.execute_script.side_effect = [ARTICLE, FRAME, FRAME]
@@ -387,6 +390,35 @@ class ManualCafeLoginTests(unittest.TestCase):
         self.assertIn('"dom_structure"', detailed)
         self.assertIn('"source_kind": "inline"', detailed)
         self.assertNotIn("PRIVATE_", detailed)
+
+
+    def test_unnamed_cafe_iframe_is_checked_and_recognizes_player(self):
+        driver = self.browser('<iframe src="' + FRAME + '"></iframe>')
+        frame = MagicMock()
+        frame.get_dom_attribute.return_value = None
+        frame.get_property.return_value = FRAME
+        driver.find_elements.return_value = [frame]
+        driver.switch_to.frame.side_effect = lambda _: setattr(driver, "page_source", HTML)
+        driver.execute_script.side_effect = [ARTICLE, FRAME, FRAME]
+        snapshot = {}
+        video = app._visible_cafe_videos(driver, app.DaumCafeExtractor(), snapshot)
+        self.assertEqual(video[0]["iframe_url"], PLAYER)
+        self.assertEqual(snapshot["body_frames"], 0)
+        self.assertEqual(snapshot["cafe_frames"], 1)
+        self.assertEqual(snapshot["documents"][1]["location"], "top/iframe[1]")
+
+    def test_cafe_frame_redirect_outside_cafe_is_not_read(self):
+        driver = self.browser('<iframe src="' + FRAME + '"></iframe>')
+        frame = MagicMock()
+        frame.get_dom_attribute.return_value = None
+        frame.get_property.return_value = FRAME
+        driver.find_elements.return_value = [frame]
+        driver.switch_to.frame.side_effect = lambda _: setattr(driver, "page_source", HTML)
+        driver.execute_script.side_effect = [ARTICLE, LOGIN]
+        snapshot = {}
+        self.assertEqual(app._visible_cafe_videos(driver, app.DaumCafeExtractor(), snapshot), [])
+        self.assertEqual(snapshot["skipped_frames"], 1)
+        self.assertEqual(len(snapshot["documents"]), 1)
 
 
 if __name__ == "__main__":

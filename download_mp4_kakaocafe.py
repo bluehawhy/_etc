@@ -226,7 +226,7 @@ def _visible_cafe_videos(driver, extractor, snapshot=None, *, debug_dom=False):
     if snapshot is not None:
         snapshot.clear()
         snapshot.update(page=cafe_page_kind(driver.current_url), documents=[],
-                        body_frames=0, skipped_frames=0)
+                        body_frames=0, cafe_frames=0, skipped_frames=0)
     if not allowed_url(driver.current_url, CAFE_HOSTS):
         return []
 
@@ -260,30 +260,57 @@ def _visible_cafe_videos(driver, extractor, snapshot=None, *, debug_dom=False):
             })
         return found
 
-    driver.switch_to.default_content()
-    found = extract_document("top")
-    if found:
-        return found
-    frames = driver.find_elements(By.CSS_SELECTOR, "iframe#cafe_main, iframe[name='cafe_main']")
-    if snapshot is not None:
-        snapshot["body_frames"] = len(frames)
-    for frame in frames:
-        try:
-            driver.switch_to.frame(frame)
-            if not allowed_url(driver.execute_script("return location.href;"), CAFE_HOSTS):
+    remaining_frames = 12
+
+    def visit(location, depth):
+        nonlocal remaining_frames
+        found = extract_document(location)
+        if found or depth >= 3 or remaining_frames <= 0:
+            return found
+        frames = driver.find_elements(By.CSS_SELECTOR, "iframe")
+        for index, frame in enumerate(frames, 1):
+            if remaining_frames <= 0:
+                break
+            remaining_frames -= 1
+            entered = False
+            try:
+                named = (frame.get_dom_attribute("id") == "cafe_main" or
+                         frame.get_dom_attribute("name") == "cafe_main")
+                if named and snapshot is not None:
+                    snapshot["body_frames"] += 1
+                # Selenium resolves the src property to an absolute URL.
+                src = frame.get_property("src") or ""
+                if not allowed_url(src, CAFE_HOSTS) and not (named and not src):
+                    if snapshot is not None:
+                        snapshot["skipped_frames"] += 1
+                    continue
+                driver.switch_to.frame(frame)
+                entered = True
+                # A declared Cafe URL can redirect: do not read the new origin's DOM.
+                if not allowed_url(driver.execute_script("return location.href;"), CAFE_HOSTS):
+                    if snapshot is not None:
+                        snapshot["skipped_frames"] += 1
+                    continue
+                if snapshot is not None:
+                    snapshot["cafe_frames"] += 1
+                label = "cafe_main" if named else f"iframe[{index}]"
+                found = visit(f"{location}/{label}", depth + 1)
+                if found:
+                    return found
+            except (NoSuchFrameException, StaleElementReferenceException):
                 if snapshot is not None:
                     snapshot["skipped_frames"] += 1
-                continue
-            found = extract_document("cafe_main")
-            if found:
-                return found
-        except (NoSuchFrameException, StaleElementReferenceException):
-            if snapshot is not None:
-                snapshot["skipped_frames"] += 1
-            continue
-        finally:
-            driver.switch_to.default_content()
-    return []
+            finally:
+                if entered:
+                    driver.switch_to.parent_frame()
+        return []
+
+    driver.switch_to.default_content()
+    try:
+        return visit("top", 0)
+    finally:
+        driver.switch_to.default_content()
+
 
 
 class CafeLoginIncomplete(Exception):
