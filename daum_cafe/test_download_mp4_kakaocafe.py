@@ -617,22 +617,6 @@ class ManualCafeLoginTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.assertEqual(app._dash_manifest_kind(body), kind)
 
-    def test_standard_dash_is_saved_atomically_without_auth_headers(self):
-        self.download_dir.mkdir()
-        output = self.download_dir / "output.mp4"
-        url = "https://media.example/example.mpd"
-        def run(argv, **kwargs):
-            self.assertEqual(argv[argv.index("-i") + 1], url)
-            self.assertNotIn("-cookies", argv)
-            self.assertNotIn("-headers", argv)
-            self.assertFalse(output.exists())
-            Path(argv[-1]).write_bytes(b"test mp4")
-            return MagicMock(returncode=0)
-        with patch.object(app.subprocess, "run", side_effect=run):
-            self.assertTrue(app.StandardDashDownloader(url, output).download())
-        self.assertEqual(output.read_bytes(), b"test mp4")
-
-
     def test_cli_uses_standard_dash_export_for_nonlegacy_manifest(self):
         row = {"index": 1, "title": "fixture", "iframe_url": PLAYER}
         url = "https://media.example/fixture.mpd"
@@ -671,23 +655,6 @@ class ManualCafeLoginTests(unittest.TestCase):
         self.assertEqual(list(self.download_dir.iterdir()), [dest])
 
 
-    def test_ffmpeg_http_error_status_is_logged_without_private_address(self):
-        self.download_dir.mkdir()
-        dest = self.download_dir / "blocked.mp4"
-        stderr = b"[https] HTTP error 403 Forbidden for https://example.test/path?token=PRIVATE"
-        log = io.StringIO()
-        with patch.object(app.subprocess, "run", return_value=MagicMock(returncode=8, stderr=stderr)) as run, \
-             redirect_stderr(log):
-            self.assertFalse(app.StandardDashDownloader("https://example.test/manifest.mpd", dest).download())
-        run.assert_called_once()  # HTTP 403은 요청 방식을 바꿔 재시도하지 않는다.
-        args = run.call_args.args[0]
-        self.assertEqual(args[args.index("-loglevel") + 1], "warning")
-        self.assertIn('"reason": "access_denied"', log.getvalue())
-        self.assertIn('"http_statuses": [403]', log.getvalue())
-        self.assertNotIn("PRIVATE", log.getvalue())
-        self.assertFalse(dest.exists())
-        self.assertEqual(list(self.download_dir.iterdir()), [])
-
     def test_ffmpeg_error_classifier_reports_status_or_protocol_not_raw_message(self):
         self.assertEqual(app._ffmpeg_failure(b"Server returned 4XX Client Error, but not one of 40{0,1,3,4}"),
                          {"reason": "http_error", "http_statuses": []})
@@ -697,87 +664,68 @@ class ManualCafeLoginTests(unittest.TestCase):
                          {"reason": "protocol_unavailable", "http_statuses": []})
 
 
-    def test_http_416_retries_once_with_sequential_manifest_request(self):
+
+    def _template_fixture(self):
+        return (b'<MPD mediaPresentationDuration="PT2S"><Period>'
+                b'<AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">'
+                b'<SegmentTemplate duration="1" initialization="$RepresentationID$-init.mp4" '
+                b'media="$RepresentationID$-$Number%03d$.m4s"/></Representation></AdaptationSet>'
+                b'<AdaptationSet mimeType="audio/mp4"><Representation id="a" bandwidth="1">'
+                b'<SegmentTemplate initialization="$RepresentationID$-init.mp4" media="$RepresentationID$-$Time$.m4s">'
+                b'<SegmentTimeline><S t="0" d="1" r="-1"/></SegmentTimeline></SegmentTemplate>'
+                b'</Representation></AdaptationSet></Period></MPD>')
+
+    def test_dash_templates_resolve_number_and_time_without_reusing_manifest_token(self):
+        plans = app._dash_download_plan(self._template_fixture(),
+                                        "https://media.example/video/clip.mpd?token=PRIVATE")
+        base = "https://media.example/video/"
+        self.assertEqual(plans, [
+            ("video", base+"v-init.mp4", [base+"v-001.m4s", base+"v-002.m4s"]),
+            ("audio", base+"a-init.mp4", [base+"a-0.m4s", base+"a-1.m4s"]),
+        ])
+
+    def test_dash_fragments_are_downloaded_by_python_and_ffmpeg_gets_only_local_paths(self):
         self.download_dir.mkdir()
-        dest = self.download_dir / "retry.mp4"
-        calls = []
-        def run(argv, **kwargs):
-            calls.append(argv)
-            tmp = Path(argv[-1])
-            if len(calls) == 1:
-                tmp.write_bytes(b"incomplete")
-                return MagicMock(returncode=8, stderr=b"HTTP error 416 Requested Range Not Satisfiable")
-            self.assertFalse(tmp.exists())
-            tmp.write_bytes(b"complete")
+        dest = self.download_dir / "joined.mp4"
+        url = "https://media.example/video/clip.mpd"
+        response = MagicMock(status_code=200, headers={})
+        response.__enter__.return_value = response
+        response.iter_content.return_value = [b"track data"]
+        def mux(args, **kwargs):
+            paths = [Path(v) for i,v in enumerate(args) if i and args[i-1] == "-i"]
+            self.assertEqual([p.name for p in paths], ["video.mp4", "audio.mp4"])
+            self.assertTrue(all(path.is_file() for path in paths))
+            self.assertNotIn(url, args)
+            Path(args[-1]).write_bytes(b"joined")
             return MagicMock(returncode=0)
+        with patch.object(app.requests, "Session") as factory, patch.object(app.subprocess, "run", side_effect=mux):
+            session = factory.return_value.__enter__.return_value
+            session.get.return_value = response
+            self.assertTrue(app.StandardDashDownloader(url, dest, manifest_body=self._template_fixture()).download())
+            self.assertEqual(session.get.call_count, 6)
+            self.assertTrue(all(not call.kwargs["allow_redirects"] for call in session.get.call_args_list))
+        self.assertEqual(dest.read_bytes(), b"joined")
 
-        with patch.object(app.subprocess, "run", side_effect=run):
-            self.assertTrue(app.StandardDashDownloader("https://example.test/fixture.mpd", dest).download())
-        self.assertEqual(len(calls), 2)
-        self.assertNotIn("-seekable", calls[0])
-        self.assertEqual(calls[1][calls[1].index("-seekable") + 1], "0")
-        self.assertEqual(dest.read_bytes(), b"complete")
-
-    def test_second_http_416_does_not_retry_again(self):
+    def test_dash_denied_segment_stops_without_retry_or_mux(self):
         self.download_dir.mkdir()
-        dest = self.download_dir / "failed.mp4"
-        failure = MagicMock(returncode=8, stderr=b"HTTP error 416 Requested Range Not Satisfiable")
-        with patch.object(app.subprocess, "run", return_value=failure) as run:
-            self.assertFalse(app.StandardDashDownloader("https://example.test/fixture.mpd", dest).download())
-        self.assertEqual(run.call_count, 2)
-        self.assertFalse(dest.exists())
+        response = MagicMock(status_code=403)
+        response.__enter__.return_value = response
+        with patch.object(app.requests, "Session") as factory, patch.object(app.subprocess, "run") as mux:
+            session = factory.return_value.__enter__.return_value
+            session.get.return_value = response
+            self.assertFalse(app.StandardDashDownloader("https://media.example/main.mpd",
+                             self.download_dir / "blocked.mp4", manifest_body=self._template_fixture()).download())
+            session.get.assert_called_once()
+            mux.assert_not_called()
 
+    def test_protected_or_unknown_origin_dash_is_not_downloaded(self):
+        body = self._template_fixture().replace(b"<Period>", b"<Period><ContentProtection/>")
+        with self.assertRaises(ValueError):
+            app._dash_download_plan(body, "https://media.example/main.mpd")
+        body = self._template_fixture().replace(b"<Period>", b"<Period><BaseURL>https://unrelated.example/</BaseURL>")
+        with self.assertRaises(ValueError):
+            app._dash_download_plan(body, "https://media.example/main.mpd")
 
-    def test_416_reuses_checked_browser_manifest_without_new_manifest_request(self):
-        self.download_dir.mkdir()
-        dest = self.download_dir / "browser.mp4"
-        body = b'<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period/></MPD>'
-        calls = []
-        def run(argv, **kwargs):
-            calls.append(argv)
-            if len(calls) == 1:
-                self.assertIsNone(kwargs["input"])
-                return MagicMock(returncode=8, stderr=b"HTTP error 416 Requested Range Not Satisfiable")
-            self.assertIn("pipe:0", argv)
-            self.assertIn(b"https://media.example/videos/", kwargs["input"])
-            self.assertNotIn(b"PRIVATE_TOKEN", kwargs["input"])
-            Path(argv[-1]).write_bytes(b"movie")
-            return MagicMock(returncode=0)
-
-        with patch.object(app.subprocess, "run", side_effect=run):
-            self.assertTrue(app.StandardDashDownloader(
-                "https://media.example/videos/main.mpd?token=PRIVATE_TOKEN", dest, manifest_body=body,
-            ).download())
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(dest.read_bytes(), b"movie")
-
-    def test_protected_manifest_cannot_be_reused_by_pipe(self):
-        body = b'<MPD><Period><ContentProtection/></Period></MPD>'
-        self.assertIsNone(app._manifest_for_pipe(body, "https://media.example/main.mpd"))
-
-
-    def test_failed_browser_manifest_reports_structure_and_masked_ffmpeg_error(self):
-        self.download_dir.mkdir()
-        body = b'<MPD><Period id="PRIVATE"><SegmentBase indexRange="1-2"/><Representation/></Period></MPD>'
-        replies = [
-            MagicMock(returncode=8, stderr=b"HTTP error 416"),
-            MagicMock(returncode=234, stderr=(
-                b"[dash @ 0xcafe] Failed to open an initialization section: https://secret.test/?token=PRIVATE\n"
-                b"Error opening input: Invalid argument for 'private@example.test'"
-            )),
-        ]
-        log = io.StringIO()
-        with patch.object(app.subprocess, "run", side_effect=replies), redirect_stderr(log):
-            self.assertFalse(app.StandardDashDownloader(
-                "https://example.test/source.mpd", self.download_dir / "failed.mp4", manifest_body=body,
-            ).download())
-        row = json.loads(log.getvalue().splitlines()[-1].removeprefix("[진단] "))
-        self.assertEqual(row["input_mode"], "browser_manifest")
-        self.assertEqual(row["manifest_shape"]["SegmentBase"], 1)
-        self.assertEqual(row["manifest_shape"]["byte_range_elements"], 1)
-        self.assertIn("failed to open an initialization section", row["error_summary"][0])
-        for secret in ("PRIVATE", "secret.test", "private@example.test", "0xcafe"):
-            self.assertNotIn(secret, log.getvalue())
 
 
 if __name__ == "__main__":

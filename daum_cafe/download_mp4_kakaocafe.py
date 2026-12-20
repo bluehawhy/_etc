@@ -3,6 +3,8 @@ import base64
 import xml.etree.ElementTree as ET
 from tempfile import TemporaryDirectory
 from html import escape
+from fractions import Fraction
+from math import ceil
 import json
 import os
 from contextvars import ContextVar
@@ -931,134 +933,245 @@ def _ffmpeg_failure(stderr):
     return {"reason": kind, "http_statuses": statuses}
 
 
-def _manifest_for_pipe(body, url):
-    """Reuse the checked manifest, keeping its original HTTPS base for relative segments."""
-    if _dash_manifest_kind(body) != "clear":
+_MAX_DASH_SEGMENTS = 12000
+_DASH_CDN_DOMAINS = ("daum.net", "daumcdn.net", "kakao.com", "kakaocdn.net")
+_DASH_TOKEN = re.compile(r"\$\$|\$(RepresentationID|Number|Time|Bandwidth)(?:%0([1-9]\d?)d)?\$")
+
+
+def _dash_duration(value):
+    match = re.fullmatch(r"P(?:(\d+)D)?T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?", value or "")
+    if not match or not any(match.groups()):
         return None
-    root = ET.fromstring(body)
-    namespace = root.tag.rsplit("}", 1)[0] + "}" if "}" in root.tag else ""
-    bases = root.findall(f"{namespace}BaseURL")
-    if not bases:
-        base = ET.Element(f"{namespace}BaseURL")
-        base.text = urljoin(url, ".")
-        root.insert(0, base)
-        bases = [base]
-    for base in bases:
-        resolved = urljoin(url, (base.text or "").strip())
-        parsed = urlsplit(resolved)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
-            return None
-        base.text = resolved
-    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    days, hours, minutes, seconds = (Fraction(v or 0) for v in match.groups())
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
 
 
-_DASH_SHAPE_TAGS = {
-    "Period", "AdaptationSet", "Representation", "BaseURL", "SegmentBase",
-    "SegmentList", "SegmentTemplate", "SegmentTimeline", "Initialization", "SegmentURL",
-}
-_FFMPEG_SAFE_WORDS = frozenset(
-    ("a an and at cannot codec connection could current data dash decrypt demuxer "
-     "duration eof error extension failed file filename find first format found fragment "
-     "get http https initialization input invalid is list loading manifest matches media "
-     "missing moov mpeg mpd no non not of on open opening option output parameters parse "
-     "period pipe playlist protocol read representation resource seek seekable segment section "
-     "size stream streams supported the to type unable unsupported valid video whitelist "
-     "argument adaptionset adaptationset baseurl range segmentbase segmentlist segmenttemplate").split()
-)
+def _dash_child(node, tag):
+    return next((child for child in node if child.tag.rsplit("}", 1)[-1] == tag), None)
 
 
-def _dash_shape(body):
+def _dash_children(node, tag):
+    return [child for child in node if child.tag.rsplit("}", 1)[-1] == tag]
+
+
+def _dash_media_url(base, value, manifest_host):
+    url = urljoin(base, value)
+    decoded = urlsplit(url)
+    host = decoded.hostname or ""
+    trusted = host == manifest_host or any(
+        host == parent or host.endswith("." + parent) for parent in _DASH_CDN_DOMAINS
+    )
+    if (not trusted or decoded.scheme != "https" or decoded.username is not None
+            or decoded.password is not None or decoded.port not in (None, 443)
+            or "\\" in url or any(ord(c) < 32 for c in url)):
+        raise ValueError("unsupported_segment_origin")
+    return url
+
+
+def _dash_template_url(value, variables, base, host):
+    cursor = 0
+    chunks = []
+    for match in _DASH_TOKEN.finditer(value):
+        literal = value[cursor:match.start()]
+        if "$" in literal:
+            raise ValueError("unsupported_template_token")
+        chunks.append(literal)
+        var, width = match.groups()
+        if var is None:
+            chunks.append("$")
+        else:
+            item = variables.get(var)
+            if item is None:
+                raise ValueError("missing_template_value")
+            chunks.append(f"{int(item):0{int(width)}d}" if width else str(item))
+        cursor = match.end()
+    if "$" in value[cursor:]:
+        raise ValueError("unsupported_template_token")
+    chunks.append(value[cursor:])
+    return _dash_media_url(base, "".join(chunks), host)
+
+
+def _dash_segment_times(timeline, options, length):
+    scale = int(options.get("timescale", "1"))
+    offset = int(options.get("presentationTimeOffset", "0"))
+    if scale <= 0:
+        raise ValueError("invalid_timescale")
+    if timeline is None:
+        duration = int(options.get("duration", "0"))
+        if duration <= 0 or length is None:
+            raise ValueError("missing_segment_duration")
+        count = ceil(length * scale / duration)
+        if not 0 < count <= _MAX_DASH_SEGMENTS:
+            raise ValueError("unsupported_segment_count")
+        return [offset + i * duration for i in range(count)]
+
+    entries = _dash_children(timeline, "S")
+    times = []
+    current = 0
+    for idx, entry in enumerate(entries):
+        current = int(entry.get("t", current))
+        duration = int(entry.get("d", "0"))
+        repeat = int(entry.get("r", "0"))
+        if duration <= 0 or repeat < -1:
+            raise ValueError("invalid_segment_timeline")
+        if repeat == -1:
+            next_t = entries[idx + 1].get("t") if idx + 1 < len(entries) else None
+            stop = int(next_t) if next_t is not None else offset + length * scale if length is not None else None
+            if stop is None or stop <= current:
+                raise ValueError("unbounded_segment_timeline")
+            repeat = ceil((stop - current) / duration) - 1
+        count = repeat + 1
+        if len(times) + count > _MAX_DASH_SEGMENTS:
+            raise ValueError("unsupported_segment_count")
+        times.extend(current + i * duration for i in range(count))
+        current += duration * count
+    if not times:
+        raise ValueError("empty_segment_timeline")
+    return times
+
+
+def _dash_download_plan(body, url):
     if _dash_manifest_kind(body) != "clear":
-        return {}
+        raise ValueError("manifest_not_clear")
     root = ET.fromstring(body)
-    counts = {}
-    for node in root.iter():
-        tag = node.tag.rsplit("}", 1)[-1]
-        if tag in _DASH_SHAPE_TAGS:
-            counts[tag] = counts.get(tag, 0) + 1
-        if set(node.attrib) & {"range", "indexRange", "mediaRange"}:
-            counts["byte_range_elements"] = counts.get("byte_range_elements", 0) + 1
-    return counts
+    periods = _dash_children(root, "Period")
+    if len(periods) != 1:
+        raise ValueError("unsupported_period_count")
+    period = periods[0]
+    length = _dash_duration(period.get("duration") or root.get("mediaPresentationDuration"))
+    host = urlsplit(url).hostname
 
+    def extend(base, node):
+        child = _dash_child(node, "BaseURL")
+        return _dash_media_url(base, child.text.strip(), host) if child is not None and child.text else base
 
-def _masked_ffmpeg_lines(stderr):
-    # Keep only fixed technical vocabulary after removing obvious URLs, quoted values and paths.
-    text = (stderr or b"").decode("utf-8", "replace") if not isinstance(stderr, str) else stderr
-    results = []
-    for line in text[-16000:].splitlines()[-25:]:
-        line = re.sub(r"https?://\S+|/\S+|\[[^\]]*\]|'[^']*'|\"[^\"]*\"", " [masked] ", line)
-        words = re.findall(r"[A-Za-z][A-Za-z0-9_]*", line.casefold())
-        kept = []
-        for word in words:
-            safe = word if word in _FFMPEG_SAFE_WORDS else "[masked]"
-            if safe != "[masked]" or not kept or kept[-1] != safe:
-                kept.append(safe)
-        if any(word != "[masked]" for word in kept):
-            summary = " ".join(kept[:24])
-            if summary not in results:
-                results.append(summary)
-    return results[-6:]
+    base = extend(extend(url, root), period)
+    reps = {"video": [], "audio": []}
+    seen = set()
+    for adaptation in _dash_children(period, "AdaptationSet"):
+        for rep in _dash_children(adaptation, "Representation"):
+            mime = rep.get("mimeType") or adaptation.get("mimeType") or ""
+            kind = (rep.get("contentType") or adaptation.get("contentType") or mime.split("/")[0]).lower()
+            if not kind:
+                codec = (rep.get("codecs") or adaptation.get("codecs") or "").lower()
+                if codec.startswith(("avc", "hev", "hvc", "av01", "vp09")):
+                    kind = "video"
+                elif codec.startswith(("mp4a", "opus", "ac-3", "ec-3")):
+                    kind = "audio"
+            if kind not in reps:
+                continue
+            seen.add(kind)
+            if mime and mime not in {"video/mp4", "audio/mp4", "application/mp4"}:
+                continue
+            opts = {}
+            timeline = None
+            for level in (period, adaptation, rep):
+                template = _dash_child(level, "SegmentTemplate")
+                if template is not None:
+                    opts.update(template.attrib)
+                    override = _dash_child(template, "SegmentTimeline")
+                    if override is not None:
+                        timeline = override
+            if opts.get("initialization") and opts.get("media"):
+                reps[kind].append((int(rep.get("bandwidth", "0")), adaptation, rep, opts, timeline))
+
+    tracks = []
+    for kind in ("video", "audio"):
+        if not reps[kind]:
+            if kind == "video" or kind in seen:
+                raise ValueError("unsupported_track")
+            continue
+        bandwidth, adaptation, rep, opts, timeline = max(reps[kind], key=lambda row: row[0])
+        rep_base = extend(extend(base, adaptation), rep)
+        number = int(opts.get("startNumber", "1"))
+        variables = {"RepresentationID": rep.get("id"), "Bandwidth": bandwidth}
+        times = _dash_segment_times(timeline, opts, length)
+        init = _dash_template_url(opts["initialization"], {**variables, "Number": number, "Time": times[0]},
+                                  rep_base, host)
+        segments = [_dash_template_url(opts["media"], {**variables, "Number": number + idx, "Time": point},
+                                       rep_base, host) for idx, point in enumerate(times)]
+        tracks.append((kind, init, segments))
+    return tracks
 
 
 class StandardDashDownloader:
-    """브라우저에서 비보호로 확인된 일반 MPD를 FFmpeg에 넘긴다."""
+    """Download clear, discrete media fragments in Python; FFmpeg only reads local tracks."""
 
     def __init__(self, url, output_filename, *, manifest_body=None):
         self.url = url
         self.manifest_body = manifest_body
         self.output_filename = Path(output_filename)
 
-    def download(self):
-        with TemporaryDirectory(prefix="daum-dash-", dir=self.output_filename.parent) as directory:
-            temp = Path(directory) / "video.mp4"
-            # 로그인 쿠키나 인증 헤더를 건네지 않는다. 네트워크 거부는 실패로 종료한다.
-            def convert(*, sequential=False, manifest=None):
-                opts = ["-f", "dash"] if manifest is not None else ["-seekable", "0"] if sequential else []
-                source = "pipe:0" if manifest is not None else self.url
-                protocols = "pipe,https,tls,tcp" if manifest is not None else "https,tls,tcp"
-                return subprocess.run(
-                    ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "warning", "-y",
-                     "-protocol_whitelist", protocols, *opts, "-i", source,
-                     "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", str(temp)],
-                    check=False, input=manifest, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE, timeout=900,
-                )
+    @staticmethod
+    def _write_track(session, track, destination):
+        kind, init, segments = track
+        total_bytes = 0
+        with destination.open("wb") as stream:
+            for index, url in enumerate([init, *segments]):
+                with session.get(url, stream=True, timeout=(10, 45), allow_redirects=False) as response:
+                    if response.status_code != 200:
+                        diagnostic("dash_segment", track=kind, index=index, http_status=response.status_code)
+                        return False
+                    if "text/html" in response.headers.get("Content-Type", "").lower():
+                        diagnostic("dash_segment", track=kind, index=index, result="not_media")
+                        return False
+                    size = 0
+                    for chunk in response.iter_content(128 * 1024):
+                        size += len(chunk)
+                        total_bytes += len(chunk)
+                        if total_bytes > 4 * 1024**3:
+                            diagnostic("dash_segment", track=kind, result="track_size_limit")
+                            return False
+                        stream.write(chunk)
+                    if not size:
+                        diagnostic("dash_segment", track=kind, index=index, result="empty_response")
+                        return False
+        diagnostic("dash_track", track=kind, segments=len(segments), result="saved")
+        return True
 
-            input_mode = "url"
+    def download(self):
+        try:
+            tracks = _dash_download_plan(self.manifest_body, self.url)
+        except (ValueError, ArithmeticError) as exc:
+            reason = str(exc)
+            if reason not in {"manifest_not_clear", "unsupported_period_count", "unsupported_track",
+                              "unsupported_segment_origin", "unsupported_template_token", "missing_template_value",
+                              "invalid_timescale", "missing_segment_duration", "unsupported_segment_count",
+                              "invalid_segment_timeline", "unbounded_segment_timeline", "empty_segment_timeline"}:
+                reason = "invalid_manifest_values"
+            diagnostic("dash_export", result="unsupported_manifest", reason=reason,
+                       manifest_shape=_dash_shape(self.manifest_body))
+            return False
+        with TemporaryDirectory(prefix="daum-dash-", dir=self.output_filename.parent) as directory:
+            work = Path(directory)
+            arguments = []
+            with requests.Session() as session:
+                session.trust_env = False  # 브라우저 쿠키나 사용자 netrc 인증을 가져오지 않는다.
+                for track in tracks:
+                    part = work / f"{track[0]}.mp4"
+                    if not self._write_track(session, track, part):
+                        return False
+                    arguments.extend(("-i", str(part)))
+            merged = work / "merged.mp4"
+            mapping = ["-map", "0:v:0"] + (["-map", "1:a:0"] if len(tracks) == 2 else [])
             try:
-                result = convert()
-                if result.returncode != 0:
-                    details = _ffmpeg_failure(result.stderr)
-                    if details["reason"] == "http_error" and details["http_statuses"] == [416]:
-                        temp.unlink(missing_ok=True)
-                        manifest = _manifest_for_pipe(self.manifest_body, self.url)
-                        if manifest is None:
-                            diagnostic("dash_export", result="retry_without_manifest_range", http_statuses=[416])
-                            input_mode = "url_sequential"
-                            result = convert(sequential=True)
-                        else:
-                            diagnostic("dash_export", result="retry_with_browser_manifest", http_statuses=[416])
-                            input_mode = "browser_manifest"
-                            result = convert(manifest=manifest)
+                result = subprocess.run(
+                    ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "warning", "-y",
+                     "-protocol_whitelist", "file", *arguments, *mapping, "-c", "copy", str(merged)],
+                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900,
+                )
             except FileNotFoundError as exc:
                 if exc.filename != "ffmpeg":
                     raise
                 diagnostic("dash_export", result="ffmpeg_failed", reason="ffmpeg_not_found")
                 return False
-            except subprocess.TimeoutExpired:
-                diagnostic("dash_export", result="ffmpeg_failed", reason="timeout")
-                return False
-            if result.returncode != 0:
+            if result.returncode != 0 or not merged.is_file() or not merged.stat().st_size:
                 details = _ffmpeg_failure(result.stderr)
                 diagnostic("dash_export", result="ffmpeg_failed", exit_code=result.returncode,
-                           input_mode=input_mode, manifest_shape=_dash_shape(self.manifest_body),
-                           error_summary=_masked_ffmpeg_lines(result.stderr), **details)
+                           input_mode="local_tracks", error_summary=_masked_ffmpeg_lines(result.stderr), **details)
                 return False
-            if not temp.is_file() or temp.stat().st_size == 0:
-                diagnostic("dash_export", result="ffmpeg_failed", exit_code=0, reason="empty_output")
-                return False
-            temp.replace(self.output_filename)
-            diagnostic("dash_export", result="saved")
+            merged.replace(self.output_filename)
+            diagnostic("dash_export", result="saved", input_mode="local_tracks")
             return True
 
 
