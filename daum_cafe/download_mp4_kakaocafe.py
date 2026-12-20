@@ -908,7 +908,7 @@ def _ffmpeg_failure(stderr):
     message = text.casefold()
     if 401 in statuses or 403 in statuses or "forbidden" in message or "unauthorized" in message:
         kind = "access_denied"
-    elif statuses:
+    elif statuses or re.search(r"\b(?:server returned|http error)\s+[45]xx\b", message):
         kind = "http_error"
     elif "not on whitelist" in message or "protocol not found" in message:
         kind = "protocol_unavailable"
@@ -942,7 +942,7 @@ class StandardDashDownloader:
             # 로그인 쿠키나 인증 헤더를 건네지 않는다. 네트워크 거부는 실패로 종료한다.
             try:
                 result = subprocess.run(
-                    ["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+                    ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "warning", "-y",
                      "-protocol_whitelist", "https,tls,tcp", "-i", self.url,
                      "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", str(temp)],
                     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900,

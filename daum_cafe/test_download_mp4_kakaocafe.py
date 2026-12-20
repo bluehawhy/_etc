@@ -676,9 +676,11 @@ class ManualCafeLoginTests(unittest.TestCase):
         dest = self.download_dir / "blocked.mp4"
         stderr = b"[https] HTTP error 403 Forbidden for https://example.test/path?token=PRIVATE"
         log = io.StringIO()
-        with patch.object(app.subprocess, "run", return_value=MagicMock(returncode=8, stderr=stderr)), \
+        with patch.object(app.subprocess, "run", return_value=MagicMock(returncode=8, stderr=stderr)) as run, \
              redirect_stderr(log):
             self.assertFalse(app.StandardDashDownloader("https://example.test/manifest.mpd", dest).download())
+        args = run.call_args.args[0]
+        self.assertEqual(args[args.index("-loglevel") + 1], "warning")
         self.assertIn('"reason": "access_denied"', log.getvalue())
         self.assertIn('"http_statuses": [403]', log.getvalue())
         self.assertNotIn("PRIVATE", log.getvalue())
@@ -686,6 +688,8 @@ class ManualCafeLoginTests(unittest.TestCase):
         self.assertEqual(list(self.download_dir.iterdir()), [])
 
     def test_ffmpeg_error_classifier_reports_status_or_protocol_not_raw_message(self):
+        self.assertEqual(app._ffmpeg_failure(b"Server returned 4XX Client Error, but not one of 40{0,1,3,4}"),
+                         {"reason": "http_error", "http_statuses": []})
         self.assertEqual(app._ffmpeg_failure(b"Server returned 404 Not Found"),
                          {"reason": "http_error", "http_statuses": [404]})
         self.assertEqual(app._ffmpeg_failure(b"Protocol file not on whitelist"),

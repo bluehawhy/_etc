@@ -61,3 +61,4 @@ python daum_cafe/download_mp4_kakaocafe.py --debug-dom '게시글 URL'
 위 명령은 저장소 최상위에서 실행합니다. 기존 `python download_mp4_kakaocafe.py` 명령도 계속 동작하며 저장 위치는 같습니다. 로그·다운로드 폴더는 필요할 때 자동 생성되며 Git에 포함되지 않습니다. 기존에 루트에 저장한 파일은 자동으로 옮기지 않습니다.
 
 FFmpeg 저장 실패 시 `dash_export`에 `reason`과 확인된 HTTP 상태만 기록합니다. FFmpeg 오류 원문, 서명된 URL 및 토큰은 로그 파일에 기록하지 않습니다.
+FFmpeg가 HTTP 상태를 경고 수준으로 출력하는 경우도 읽지만, 원문은 저장하거나 표시하지 않습니다.
