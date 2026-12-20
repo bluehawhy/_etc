@@ -679,6 +679,7 @@ class ManualCafeLoginTests(unittest.TestCase):
         with patch.object(app.subprocess, "run", return_value=MagicMock(returncode=8, stderr=stderr)) as run, \
              redirect_stderr(log):
             self.assertFalse(app.StandardDashDownloader("https://example.test/manifest.mpd", dest).download())
+        run.assert_called_once()  # HTTP 403은 요청 방식을 바꿔 재시도하지 않는다.
         args = run.call_args.args[0]
         self.assertEqual(args[args.index("-loglevel") + 1], "warning")
         self.assertIn('"reason": "access_denied"', log.getvalue())
@@ -694,6 +695,37 @@ class ManualCafeLoginTests(unittest.TestCase):
                          {"reason": "http_error", "http_statuses": [404]})
         self.assertEqual(app._ffmpeg_failure(b"Protocol file not on whitelist"),
                          {"reason": "protocol_unavailable", "http_statuses": []})
+
+
+    def test_http_416_retries_once_with_sequential_manifest_request(self):
+        self.download_dir.mkdir()
+        dest = self.download_dir / "retry.mp4"
+        calls = []
+        def run(argv, **kwargs):
+            calls.append(argv)
+            tmp = Path(argv[-1])
+            if len(calls) == 1:
+                tmp.write_bytes(b"incomplete")
+                return MagicMock(returncode=8, stderr=b"HTTP error 416 Requested Range Not Satisfiable")
+            self.assertFalse(tmp.exists())
+            tmp.write_bytes(b"complete")
+            return MagicMock(returncode=0)
+
+        with patch.object(app.subprocess, "run", side_effect=run):
+            self.assertTrue(app.StandardDashDownloader("https://example.test/fixture.mpd", dest).download())
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("-seekable", calls[0])
+        self.assertEqual(calls[1][calls[1].index("-seekable") + 1], "0")
+        self.assertEqual(dest.read_bytes(), b"complete")
+
+    def test_second_http_416_does_not_retry_again(self):
+        self.download_dir.mkdir()
+        dest = self.download_dir / "failed.mp4"
+        failure = MagicMock(returncode=8, stderr=b"HTTP error 416 Requested Range Not Satisfiable")
+        with patch.object(app.subprocess, "run", return_value=failure) as run:
+            self.assertFalse(app.StandardDashDownloader("https://example.test/fixture.mpd", dest).download())
+        self.assertEqual(run.call_count, 2)
+        self.assertFalse(dest.exists())
 
 
 if __name__ == "__main__":

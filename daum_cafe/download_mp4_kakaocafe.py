@@ -940,13 +940,23 @@ class StandardDashDownloader:
         with TemporaryDirectory(prefix="daum-dash-", dir=self.output_filename.parent) as directory:
             temp = Path(directory) / "video.mp4"
             # 로그인 쿠키나 인증 헤더를 건네지 않는다. 네트워크 거부는 실패로 종료한다.
-            try:
-                result = subprocess.run(
+            def convert(*, sequential=False):
+                opts = ["-seekable", "0"] if sequential else []
+                return subprocess.run(
                     ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "warning", "-y",
-                     "-protocol_whitelist", "https,tls,tcp", "-i", self.url,
+                     "-protocol_whitelist", "https,tls,tcp", *opts, "-i", self.url,
                      "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", str(temp)],
                     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900,
                 )
+
+            try:
+                result = convert()
+                if result.returncode != 0:
+                    details = _ffmpeg_failure(result.stderr)
+                    if details["reason"] == "http_error" and details["http_statuses"] == [416]:
+                        temp.unlink(missing_ok=True)
+                        diagnostic("dash_export", result="retry_without_manifest_range", http_statuses=[416])
+                        result = convert(sequential=True)
             except FileNotFoundError as exc:
                 if exc.filename != "ffmpeg":
                     raise

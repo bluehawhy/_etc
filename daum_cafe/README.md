@@ -62,3 +62,5 @@ python daum_cafe/download_mp4_kakaocafe.py --debug-dom '게시글 URL'
 
 FFmpeg 저장 실패 시 `dash_export`에 `reason`과 확인된 HTTP 상태만 기록합니다. FFmpeg 오류 원문, 서명된 URL 및 토큰은 로그 파일에 기록하지 않습니다.
 FFmpeg가 HTTP 상태를 경고 수준으로 출력하는 경우도 읽지만, 원문은 저장하거나 표시하지 않습니다.
+
+저장 요청에서 HTTP 416만 발생하면 MPD 파일을 구간 요청 없이 순차 읽기 방식으로 한 번 다시 열어 봅니다. 401·403 등 다른 오류에는 이 재시도를 하지 않습니다.
