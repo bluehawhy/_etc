@@ -1,4 +1,8 @@
 import argparse
+import io
+import json
+import stat
+from contextlib import redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -15,6 +19,26 @@ HTML = ('<div id="user_contents"><p>테스트 영상</p><div class="figure-video
 
 
 class ManualCafeLoginTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.log_dir = Path(directory.name)
+        original = app.open_diagnostic_log
+
+        def isolated_log():
+            # 파일 생성 구현은 그대로 쓰고 실행 디렉터리만 테스트 폴더로 바꾼다.
+            import os
+            cwd = Path.cwd()
+            try:
+                os.chdir(directory.name)
+                return original()
+            finally:
+                os.chdir(cwd)
+
+        logger = patch.object(app, "open_diagnostic_log", side_effect=isolated_log)
+        logger.start()
+        self.addCleanup(logger.stop)
+
     def browser(self, html=HTML):
         driver = MagicMock()
         driver.current_window_handle = "post"
@@ -163,6 +187,72 @@ class ManualCafeLoginTests(unittest.TestCase):
             players.return_value.find_mpd_url.assert_called_once_with(PLAYER)
             downloader.assert_called_once_with("test", {"User-Agent": "test"},
                                                player_cookies, "테스트 영상.mp4")
+
+
+    def test_timeout_explains_unsupported_markup_without_private_data(self):
+        html = ('<article id="user_contents">PRIVATE_TEXT'
+                '<video src="https://example.test/v?token=PRIVATE_TOKEN"></video>'
+                '<iframe data-src="https://tv.kakao.com/embed/player/cliplink/123?secret=PRIVATE_TOKEN">'
+                '</iframe></article>')
+        driver = self.browser(html)
+        driver.find_elements.return_value = []
+        log = io.StringIO()
+        with patch.object(app, "new_cafe_browser", return_value=driver), \
+             patch("builtins.input"), redirect_stderr(log):
+            with self.assertRaises(app.TimeoutException):
+                app.read_cafe_url(ARTICLE, wait_seconds=0)
+        lines = [json.loads(line.removeprefix("[진단] ")) for line in log.getvalue().splitlines()]
+        self.assertEqual([line["stage"] for line in lines], ["initial_scan", "confirmed_scan"])
+        row = lines[-1]["documents"][0]
+        self.assertEqual((row["video_tags"], row["lazy_iframes"], row["player_iframes"]), (1, 1, 1))
+        self.assertEqual(row["parser_candidates"], 0)
+        self.assertNotIn("PRIVATE_", log.getvalue())
+        self.assertNotIn("https://", log.getvalue())
+        driver.get_cookies.assert_not_called()
+
+    def test_failure_logs_stage_and_not_raw_webdriver_error(self):
+        log = io.StringIO()
+        factory = MagicMock(side_effect=app.WebDriverException("PRIVATE_TOKEN"))
+        with redirect_stderr(log), self.assertRaises(app.WebDriverException):
+            app.read_cafe_url(ARTICLE, browser_factory=factory, wait_seconds=0)
+        self.assertIn("chrome_start", log.getvalue())
+        self.assertIn("WebDriverException", log.getvalue())
+        self.assertNotIn("PRIVATE_TOKEN", log.getvalue())
+
+    def test_missing_manifest_marks_stream_lookup(self):
+        log = io.StringIO()
+        item = {"index": 1, "title": "PRIVATE_TITLE", "iframe_url": PLAYER}
+        with patch.object(app, "read_cafe_url", return_value=[item]), \
+             patch.object(app, "MpdUrlFinder") as finder, redirect_stderr(log):
+            finder.return_value.find_mpd_url.return_value = (None, {}, [])
+            self.assertEqual(app.main([ARTICLE]), 1)
+        self.assertIn("manifest_not_found", log.getvalue())
+        self.assertNotIn("PRIVATE_TITLE", log.getvalue())
+
+
+    def test_cli_writes_private_timestamped_log_on_read_failure(self):
+        driver = self.browser('<article id="user_contents">PRIVATE_TITLE</article>')
+        driver.find_elements.return_value = []
+
+        def fast_read(url, **kwargs):
+            return read(url, browser_factory=lambda **_: driver, wait_seconds=0,
+                        confirm=lambda _: None, **kwargs)
+
+        read = app.read_cafe_url
+        with patch.object(app, "read_cafe_url", side_effect=fast_read):
+            self.assertEqual(app.main([ARTICLE]), 1)
+            self.assertEqual(app.main([ARTICLE]), 1)
+        logs = sorted(self.log_dir.glob("*.log"))
+        self.assertEqual(len(logs), 2)
+        for log in logs:
+            self.assertRegex(log.name, r"^download_mp4_kakaocafe_\d{8}_\d{6}_\d{6}\.log$")
+            self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+            contents = log.read_text(encoding="utf-8")
+            self.assertIn('"stage": "confirmed_scan"', contents)
+            self.assertIn('"exit_code": 1', contents)
+            self.assertNotIn(ARTICLE, contents)
+            self.assertNotIn("PRIVATE_TITLE", contents)
+        driver.get_cookies.assert_not_called()
 
 
 if __name__ == "__main__":

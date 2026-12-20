@@ -1,7 +1,11 @@
 import argparse
 import json
+import os
+from contextvars import ContextVar
+from datetime import datetime
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 import stat
@@ -116,34 +120,99 @@ def new_cafe_browser(*, temporary_session=False):
     return webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
 
 
-def _visible_cafe_videos(driver, extractor):
+_DIAGNOSTIC_FILE = ContextVar("diagnostic_file", default=None)
+
+
+def open_diagnostic_log():
+    prefix = Path(__file__).stem
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    path = Path(f"{prefix}_{timestamp}.log")
+    # 새 파일만 생성하며 이미 존재하는 파일이나 심볼릭 링크는 열지 않는다.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    return path, os.fdopen(fd, "w", encoding="utf-8", buffering=1)
+
+
+def diagnostic(stage, **fields):
+    """로그에는 상태 코드·개수만 기록하고 URL, 쿠키, 본문을 남기지 않는다."""
+    entry = {"time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+             "stage": stage, **fields}
+    line = "[진단] " + json.dumps(entry, ensure_ascii=False)
+    print(line, file=sys.stderr, flush=True)
+    stream = _DIAGNOSTIC_FILE.get()
+    if stream is not None:
+        try:
+            print(line, file=stream, flush=True)
+        except OSError:
+            _DIAGNOSTIC_FILE.set(None)
+            print("로그 파일에 더 이상 쓸 수 없습니다. 진단은 터미널에 계속 표시됩니다.",
+                  file=sys.stderr, flush=True)
+
+
+def cafe_page_kind(url):
+    if allowed_url(url, CAFE_HOSTS):
+        return "cafe"
+    if allowed_url(url, {"accounts.kakao.com", "logins.daum.net"}):
+        return "login"
+    return "other"
+
+
+def _visible_cafe_videos(driver, extractor, snapshot=None):
+    if snapshot is not None:
+        snapshot.clear()
+        snapshot.update(page=cafe_page_kind(driver.current_url), documents=[],
+                        body_frames=0, skipped_frames=0)
     if not allowed_url(driver.current_url, CAFE_HOSTS):
         return []
 
-    def extract_document():
-        # 상대 iframe 주소는 게시글 또는 본문 프레임 기준으로 해석한다.
+    def extract_document(location):
         base = driver.execute_script("return document.baseURI;")
+        html = driver.page_source
+        candidates = extractor.extract_videos_with_titles(html)
         found = []
-        for item in extractor.extract_videos_with_titles(driver.page_source):
+        for item in candidates:
             player = urljoin(base, item["iframe_url"])
             if allowed_url(player, PLAYER_HOSTS):
                 found.append({**item, "index": len(found) + 1, "iframe_url": player})
+        if snapshot is not None:
+            soup = BeautifulSoup(html, "html.parser")
+            figures = soup.select(".figure-video")
+            snapshot["documents"].append({
+                "location": location,
+                "body": bool(soup.select_one("#user_contents, #bbs_contents")),
+                "figure_video": len(figures),
+                "video_tags": len(soup.select("video")),
+                "iframes": len(soup.select("iframe")),
+                "lazy_iframes": len(soup.select("iframe[data-src]")),
+                "player_iframes": sum(
+                    allowed_url(urljoin(base, f.get("src") or f.get("data-src") or ""),
+                                PLAYER_HOSTS)
+                    for f in soup.select("iframe")
+                ),
+                "parser_candidates": len(candidates),
+                "accepted_players": len(found),
+            })
         return found
 
     driver.switch_to.default_content()
-    found = extract_document()
+    found = extract_document("top")
     if found:
         return found
-    for frame in driver.find_elements(By.CSS_SELECTOR, "iframe#cafe_main, iframe[name='cafe_main']"):
+    frames = driver.find_elements(By.CSS_SELECTOR, "iframe#cafe_main, iframe[name='cafe_main']")
+    if snapshot is not None:
+        snapshot["body_frames"] = len(frames)
+    for frame in frames:
         try:
             driver.switch_to.frame(frame)
             if not allowed_url(driver.execute_script("return location.href;"), CAFE_HOSTS):
+                if snapshot is not None:
+                    snapshot["skipped_frames"] += 1
                 continue
-            found = extract_document()
+            found = extract_document("cafe_main")
             if found:
                 return found
         except (NoSuchFrameException, StaleElementReferenceException):
-            # 카페가 본문 프레임을 교체 중이면 다음 대기 주기에 다시 확인한다.
+            if snapshot is not None:
+                snapshot["skipped_frames"] += 1
             continue
         finally:
             driver.switch_to.default_content()
@@ -154,32 +223,47 @@ def read_cafe_url(url, *, temporary_session=False, browser_factory=None,
                   confirm=None, wait_seconds=10):
     """기존 세션으로 읽고, 필요할 때만 사용자에게 로그인을 맡긴다."""
     url = cafe_url(url)
-    browser = (browser_factory or new_cafe_browser)(temporary_session=temporary_session)
+    stage = "chrome_start"
+    browser = None
+    snapshot = {}
     try:
+        browser = (browser_factory or new_cafe_browser)(temporary_session=temporary_session)
+        stage = "article_open"
         browser.set_page_load_timeout(30)
         original_tab = browser.current_window_handle
         browser.get(url)
         extractor = DaumCafeExtractor()
+        stage = "initial_scan"
         if allowed_url(browser.current_url, CAFE_HOSTS):
             try:
                 return WebDriverWait(browser, min(3, wait_seconds)).until(
-                    lambda driver: _visible_cafe_videos(driver, extractor)
+                    lambda driver: _visible_cafe_videos(driver, extractor, snapshot)
                 )
             except TimeoutException:
-                pass
+                diagnostic(stage, **snapshot)
+        else:
+            diagnostic(stage, page=cafe_page_kind(browser.current_url))
+        stage = "manual_confirmation"
         (confirm or input)(
             "열린 Chrome에서 필요하면 직접 로그인하고 게시글을 확인하세요. "
             "준비가 되면 이 터미널에서 Enter: "
         )
         browser.switch_to.window(original_tab)
-        # 로그인 후 다른 페이지에 있다면 같은 세션으로 원래 글을 다시 연다.
+        stage = "article_reopen"
         if browser.current_url != url:
+            diagnostic("article_reopen", page=cafe_page_kind(browser.current_url))
             browser.get(url)
+        stage = "confirmed_scan"
         return WebDriverWait(browser, wait_seconds).until(
-            lambda driver: _visible_cafe_videos(driver, extractor)
+            lambda driver: _visible_cafe_videos(driver, extractor, snapshot)
         )
+    except (WebDriverException, OSError) as exc:
+        diagnostic(stage, error=type(exc).__name__,
+                   **(snapshot if stage == "confirmed_scan" else {}))
+        raise
     finally:
-        browser.quit()
+        if browser is not None:
+            browser.quit()
 
 
 # ==============================================================================
@@ -265,6 +349,7 @@ class KakaoMpdDownloader:
             init_url = f"{base_url}{track_dir}/init.m4s{query_string}"
             r_init = requests.get(init_url, headers=req_headers)
             if r_init.status_code != 200:
+                diagnostic("track_init", track=track_name, http_status=r_init.status_code)
                 print(f"  ❌ {track_name} init 받기 실패 (상태: {r_init.status_code})")
                 return False
             f.write(r_init.content)
@@ -277,6 +362,8 @@ class KakaoMpdDownloader:
                 r_seg = requests.get(seg_url, headers=req_headers)
 
                 if r_seg.status_code != 200:
+                    diagnostic("track_end", track=track_name, segments=idx - 1,
+                               http_status=r_seg.status_code)
                     print(f"\n  -> {track_name} 총 {idx - 1}개 조각 수집 완료!")
                     break
 
@@ -330,7 +417,7 @@ class KakaoMpdDownloader:
             temp_v.unlink(missing_ok=True)
             temp_a.unlink(missing_ok=True)
             
-            print(f"  ✅ [3/3] 변환 성공! -> {self.output_filename}\n")
+            print("  ✅ [3/3] 변환 성공!\n")
             return True
 
         return False
@@ -352,6 +439,26 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.temporary_session and not args.url:
         parser.error("--temporary-session에는 게시글 URL이 필요합니다.")
+    try:
+        log_path, stream = open_diagnostic_log()
+    except OSError:
+        print("현재 폴더에 로그 파일을 만들 수 없습니다. 쓰기 권한을 확인해 주세요.",
+              file=sys.stderr)
+        return 1
+    print(f"진단 로그: {log_path}", file=sys.stderr)
+    with stream:
+        token = _DIAGNOSTIC_FILE.set(stream)
+        try:
+            diagnostic("start", mode="url" if args.url else "clipboard",
+                       temporary_session=args.temporary_session)
+            result = _run(args)
+            diagnostic("finish", exit_code=result)
+            return result
+        finally:
+            _DIAGNOSTIC_FILE.reset(token)
+
+
+def _run(args):
     if args.url:
         try:
             videos = read_cafe_url(args.url, temporary_session=args.temporary_session)
@@ -359,6 +466,7 @@ def main(argv=None):
             print("게시글 또는 지원되는 영상이 확인되지 않았습니다. 로그인, 게시글 권한, 영상 포함 여부를 확인해 주세요.")
             return 1
         except (EOFError, KeyboardInterrupt):
+            diagnostic("cancelled")
             print("취소했습니다.")
             return 1
         except WebDriverException:
@@ -374,23 +482,42 @@ def main(argv=None):
             print("추출된 동영상이 없습니다. 카페 본문 HTML이 복사됐는지 확인해 주세요.")
             return 1
 
+    diagnostic("players_found", count=len(videos))
     print(f"\n총 {len(videos)}개의 동영상을 찾았습니다.")
     # 카페 로그인 쿠키는 읽거나 내보내지 않는다. 기존 재생기용 세션은 별도로 시작한다.
-    finder = MpdUrlFinder()
+    try:
+        finder = MpdUrlFinder()
+    except (OSError, WebDriverException, requests.RequestException) as exc:
+        diagnostic("player_browser_start", error=type(exc).__name__)
+        return 1
     saved = 0
     try:
         for item in videos:
             title = item["title"]
             output_filename = f"{title}.mp4"
-            print(f"[{item['index']}/{len(videos)}] {output_filename}")
-            mpd_url, headers, cookies = finder.find_mpd_url(item["iframe_url"])
+            print(f"[{item['index']}/{len(videos)}] 영상 처리 중")
+            try:
+                mpd_url, headers, cookies = finder.find_mpd_url(item["iframe_url"])
+            except WebDriverException as exc:
+                diagnostic("player_open", index=item["index"], error=type(exc).__name__)
+                continue
             if not mpd_url:
+                diagnostic("stream_lookup", index=item["index"], result="manifest_not_found")
                 print("MPD URL을 찾지 못했습니다. 다음 영상으로 넘어갑니다.")
                 continue
             downloader = KakaoMpdDownloader(mpd_url, headers, cookies, output_filename)
-            saved += bool(downloader.download())
+            try:
+                ok = downloader.download()
+            except (requests.RequestException, OSError, subprocess.CalledProcessError) as exc:
+                diagnostic("merge" if isinstance(exc, subprocess.CalledProcessError) else "download",
+                           index=item["index"], error=type(exc).__name__)
+                continue
+            if not ok:
+                diagnostic("download", index=item["index"], result="track_failed")
+            saved += bool(ok)
     finally:
         finder.close()
+    diagnostic("save_result", saved=saved, total=len(videos))
     print(f"저장 결과: {saved}/{len(videos)}개")
     return 0 if saved == len(videos) else 1
 

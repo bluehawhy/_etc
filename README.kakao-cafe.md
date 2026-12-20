@@ -33,3 +33,7 @@ URL을 생략하면 기존처럼 클립보드에 복사해 둔 게시글 본문 
 ```bash
 python -m unittest test_download_mp4_kakaocafe
 ```
+
+## 실패 로그
+
+실행 폴더에 `download_mp4_kakaocafe_YYYYMMDD_HHMMSS_마이크로초.log`가 실행마다 생성됩니다. `[진단]` 줄에는 로그인 페이지 여부, 본문·프레임·영상 요소 개수, 플레이어 탐색 및 저장 단계가 기록됩니다. `initial_scan`은 Enter 전, `confirmed_scan`은 Enter 후 검사입니다. 쿠키, 계정 정보, 게시글 본문, 영상 URL은 기록하지 않으며 `*.log`는 Git에서 제외됩니다.
