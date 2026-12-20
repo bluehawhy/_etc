@@ -756,5 +756,29 @@ class ManualCafeLoginTests(unittest.TestCase):
         self.assertIsNone(app._manifest_for_pipe(body, "https://media.example/main.mpd"))
 
 
+    def test_failed_browser_manifest_reports_structure_and_masked_ffmpeg_error(self):
+        self.download_dir.mkdir()
+        body = b'<MPD><Period id="PRIVATE"><SegmentBase indexRange="1-2"/><Representation/></Period></MPD>'
+        replies = [
+            MagicMock(returncode=8, stderr=b"HTTP error 416"),
+            MagicMock(returncode=234, stderr=(
+                b"[dash @ 0xcafe] Failed to open an initialization section: https://secret.test/?token=PRIVATE\n"
+                b"Error opening input: Invalid argument for 'private@example.test'"
+            )),
+        ]
+        log = io.StringIO()
+        with patch.object(app.subprocess, "run", side_effect=replies), redirect_stderr(log):
+            self.assertFalse(app.StandardDashDownloader(
+                "https://example.test/source.mpd", self.download_dir / "failed.mp4", manifest_body=body,
+            ).download())
+        row = json.loads(log.getvalue().splitlines()[-1].removeprefix("[진단] "))
+        self.assertEqual(row["input_mode"], "browser_manifest")
+        self.assertEqual(row["manifest_shape"]["SegmentBase"], 1)
+        self.assertEqual(row["manifest_shape"]["byte_range_elements"], 1)
+        self.assertIn("failed to open an initialization section", row["error_summary"][0])
+        for secret in ("PRIVATE", "secret.test", "private@example.test", "0xcafe"):
+            self.assertNotIn(secret, log.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

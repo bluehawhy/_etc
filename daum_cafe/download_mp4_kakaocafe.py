@@ -952,6 +952,54 @@ def _manifest_for_pipe(body, url):
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
+_DASH_SHAPE_TAGS = {
+    "Period", "AdaptationSet", "Representation", "BaseURL", "SegmentBase",
+    "SegmentList", "SegmentTemplate", "SegmentTimeline", "Initialization", "SegmentURL",
+}
+_FFMPEG_SAFE_WORDS = frozenset(
+    ("a an and at cannot codec connection could current data dash decrypt demuxer "
+     "duration eof error extension failed file filename find first format found fragment "
+     "get http https initialization input invalid is list loading manifest matches media "
+     "missing moov mpeg mpd no non not of on open opening option output parameters parse "
+     "period pipe playlist protocol read representation resource seek seekable segment section "
+     "size stream streams supported the to type unable unsupported valid video whitelist "
+     "argument adaptionset adaptationset baseurl range segmentbase segmentlist segmenttemplate").split()
+)
+
+
+def _dash_shape(body):
+    if _dash_manifest_kind(body) != "clear":
+        return {}
+    root = ET.fromstring(body)
+    counts = {}
+    for node in root.iter():
+        tag = node.tag.rsplit("}", 1)[-1]
+        if tag in _DASH_SHAPE_TAGS:
+            counts[tag] = counts.get(tag, 0) + 1
+        if set(node.attrib) & {"range", "indexRange", "mediaRange"}:
+            counts["byte_range_elements"] = counts.get("byte_range_elements", 0) + 1
+    return counts
+
+
+def _masked_ffmpeg_lines(stderr):
+    # Keep only fixed technical vocabulary after removing obvious URLs, quoted values and paths.
+    text = (stderr or b"").decode("utf-8", "replace") if not isinstance(stderr, str) else stderr
+    results = []
+    for line in text[-16000:].splitlines()[-25:]:
+        line = re.sub(r"https?://\S+|/\S+|\[[^\]]*\]|'[^']*'|\"[^\"]*\"", " [masked] ", line)
+        words = re.findall(r"[A-Za-z][A-Za-z0-9_]*", line.casefold())
+        kept = []
+        for word in words:
+            safe = word if word in _FFMPEG_SAFE_WORDS else "[masked]"
+            if safe != "[masked]" or not kept or kept[-1] != safe:
+                kept.append(safe)
+        if any(word != "[masked]" for word in kept):
+            summary = " ".join(kept[:24])
+            if summary not in results:
+                results.append(summary)
+    return results[-6:]
+
+
 class StandardDashDownloader:
     """브라우저에서 비보호로 확인된 일반 MPD를 FFmpeg에 넘긴다."""
 
@@ -976,6 +1024,7 @@ class StandardDashDownloader:
                     stderr=subprocess.PIPE, timeout=900,
                 )
 
+            input_mode = "url"
             try:
                 result = convert()
                 if result.returncode != 0:
@@ -985,9 +1034,11 @@ class StandardDashDownloader:
                         manifest = _manifest_for_pipe(self.manifest_body, self.url)
                         if manifest is None:
                             diagnostic("dash_export", result="retry_without_manifest_range", http_statuses=[416])
+                            input_mode = "url_sequential"
                             result = convert(sequential=True)
                         else:
                             diagnostic("dash_export", result="retry_with_browser_manifest", http_statuses=[416])
+                            input_mode = "browser_manifest"
                             result = convert(manifest=manifest)
             except FileNotFoundError as exc:
                 if exc.filename != "ffmpeg":
@@ -999,7 +1050,9 @@ class StandardDashDownloader:
                 return False
             if result.returncode != 0:
                 details = _ffmpeg_failure(result.stderr)
-                diagnostic("dash_export", result="ffmpeg_failed", exit_code=result.returncode, **details)
+                diagnostic("dash_export", result="ffmpeg_failed", exit_code=result.returncode,
+                           input_mode=input_mode, manifest_shape=_dash_shape(self.manifest_body),
+                           error_summary=_masked_ffmpeg_lines(result.stderr), **details)
                 return False
             if not temp.is_file() or temp.stat().st_size == 0:
                 diagnostic("dash_export", result="ffmpeg_failed", exit_code=0, reason="empty_output")
