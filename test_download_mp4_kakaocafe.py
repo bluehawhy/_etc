@@ -75,7 +75,7 @@ class ManualCafeLoginTests(unittest.TestCase):
                                    confirm=user_signs_in, wait_seconds=0)
         self.assertEqual(videos, [{"index": 1, "title": "테스트 영상", "iframe_url": PLAYER}])
         self.assertEqual([c.args for c in driver.get.call_args_list], [(ARTICLE,), (ARTICLE,)])
-        driver.switch_to.window.assert_called_once_with("post")
+        driver.switch_to.window.assert_called_with("post")
         driver.get_cookies.assert_not_called()
         driver.quit.assert_called_once()
 
@@ -100,6 +100,7 @@ class ManualCafeLoginTests(unittest.TestCase):
 
     def test_login_window_closes_on_cancel(self):
         driver = self.browser("")
+        driver.get.side_effect = lambda _: setattr(driver, "current_url", LOGIN)
         with self.assertRaises(KeyboardInterrupt):
             app.read_cafe_url(ARTICLE, browser_factory=lambda **_: driver,
                               confirm=MagicMock(side_effect=KeyboardInterrupt),
@@ -202,7 +203,7 @@ class ManualCafeLoginTests(unittest.TestCase):
             with self.assertRaises(app.TimeoutException):
                 app.read_cafe_url(ARTICLE, wait_seconds=0)
         lines = [json.loads(line.removeprefix("[진단] ")) for line in log.getvalue().splitlines()]
-        self.assertEqual([line["stage"] for line in lines], ["initial_scan", "confirmed_scan"])
+        self.assertEqual([line["stage"] for line in lines], ["initial_scan"])
         row = lines[-1]["documents"][0]
         self.assertEqual((row["video_tags"], row["lazy_iframes"], row["player_iframes"]), (1, 1, 1))
         self.assertEqual(row["parser_candidates"], 0)
@@ -248,11 +249,93 @@ class ManualCafeLoginTests(unittest.TestCase):
             self.assertRegex(log.name, r"^download_mp4_kakaocafe_\d{8}_\d{6}_\d{6}\.log$")
             self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
             contents = log.read_text(encoding="utf-8")
-            self.assertIn('"stage": "confirmed_scan"', contents)
+            self.assertIn('"stage": "initial_scan"', contents)
             self.assertIn('"exit_code": 1', contents)
             self.assertNotIn(ARTICLE, contents)
             self.assertNotIn("PRIVATE_TITLE", contents)
         driver.get_cookies.assert_not_called()
+
+
+    def test_cafe_button_opens_popup_and_reuses_single_account(self):
+        driver = self.browser("")
+        driver.window_handles = ["post"]
+        login_button = MagicMock(text="로그인")
+        login_button.get_dom_attribute.return_value = None
+        account = MagicMock(text="sample@kakao.example")
+        account.get_dom_attribute.return_value = None
+        heading = MagicMock(text="카카오 계정을 선택해 주세요.")
+
+        def get(url):
+            driver.current_url = url
+            driver.page_source = HTML if driver.get.call_count > 1 else ""
+
+        def switch(handle):
+            driver.current_url = LOGIN if handle == "popup" else ARTICLE
+
+        def elements(kind, selector):
+            if driver.current_url == LOGIN:
+                if selector.startswith("h1"):
+                    return [heading]
+                return [account] if selector.startswith("button") else []
+            return [login_button] if selector.startswith("a,") else []
+
+        driver.get.side_effect = get
+        driver.switch_to.window.side_effect = switch
+        driver.find_elements.side_effect = elements
+        login_button.click.side_effect = lambda: driver.window_handles.append("popup")
+        account.click.side_effect = lambda: driver.window_handles.remove("popup")
+        confirm = MagicMock()
+        result = app.read_cafe_url(ARTICLE, browser_factory=lambda **_: driver,
+                                   confirm=confirm, wait_seconds=0)
+        self.assertEqual(result[0]["iframe_url"], PLAYER)
+        login_button.click.assert_called_once()
+        account.click.assert_called_once()
+        confirm.assert_not_called()
+        driver.get_cookies.assert_not_called()
+
+    def test_multiple_accounts_require_manual_choice(self):
+        driver = self.browser()
+        driver.current_url = LOGIN
+        first = MagicMock(text="first@kakao.example")
+        second = MagicMock(text="second@kakao.example")
+        heading = MagicMock(text="계정 선택")
+        driver.find_elements.side_effect = lambda _, selector: (
+            [heading] if selector.startswith("h1") else
+            [first, second] if selector.startswith("button") else []
+        )
+        self.assertIsNone(app._single_kakao_account(driver))
+        first.click.assert_not_called()
+        second.click.assert_not_called()
+
+    def test_auth_form_and_other_sites_do_not_select_any_account(self):
+        driver = self.browser()
+        driver.current_url = LOGIN
+        driver.find_elements.return_value = [MagicMock()]
+        self.assertIsNone(app._single_kakao_account(driver))
+        driver.current_url = "https://accounts.kakao.com.example/login"
+        driver.find_elements.reset_mock()
+        self.assertIsNone(app._single_kakao_account(driver))
+        driver.find_elements.assert_not_called()
+
+    def test_article_with_missing_video_does_not_click_login(self):
+        driver = self.browser('<div id="user_contents">본문은 있습니다</div>')
+        confirm = MagicMock()
+        with patch.object(app, "_cafe_login_button") as login, self.assertRaises(app.TimeoutException):
+            app.read_cafe_url(ARTICLE, browser_factory=lambda **_: driver,
+                              confirm=confirm, wait_seconds=0)
+        login.assert_not_called()
+        confirm.assert_not_called()
+
+
+    def test_login_button_does_not_follow_an_unrelated_host(self):
+        driver = self.browser("")
+        button = MagicMock(text="로그인")
+        button.get_dom_attribute.return_value = "https://unrelated.example/login"
+        driver.find_elements.side_effect = lambda _, selector: (
+            [button] if selector.startswith("a,") else []
+        )
+        self.assertFalse(app._cafe_login_button(driver, click=True))
+        button.click.assert_not_called()
 
 
 if __name__ == "__main__":

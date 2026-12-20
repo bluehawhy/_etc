@@ -16,7 +16,7 @@ from bs4 import BeautifulSoup
 
 from selenium import webdriver
 from selenium.common.exceptions import (
-    NoSuchFrameException, StaleElementReferenceException, TimeoutException, WebDriverException,
+    NoSuchFrameException, NoSuchWindowException, StaleElementReferenceException, TimeoutException, WebDriverException,
 )
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
@@ -79,6 +79,8 @@ class DaumCafeExtractor:
 
 
 CAFE_HOSTS = {"cafe.daum.net", "m.cafe.daum.net"}
+KAKAO_AUTH_HOSTS = {"accounts.kakao.com"}
+CAFE_AUTH_HOSTS = KAKAO_AUTH_HOSTS | {"logins.daum.net", "login.daum.net"}
 CAFE_PROFILE_PATH = Path.home() / ".daum-cafe-video-chrome"
 PLAYER_HOSTS = {"tv.kakao.com", "play-tv.kakao.com", "videofarm.daum.net", "tvpot.daum.net"}
 
@@ -151,7 +153,7 @@ def diagnostic(stage, **fields):
 def cafe_page_kind(url):
     if allowed_url(url, CAFE_HOSTS):
         return "cafe"
-    if allowed_url(url, {"accounts.kakao.com", "logins.daum.net"}):
+    if allowed_url(url, CAFE_AUTH_HOSTS):
         return "login"
     return "other"
 
@@ -219,13 +221,111 @@ def _visible_cafe_videos(driver, extractor, snapshot=None):
     return []
 
 
+class CafeLoginIncomplete(Exception):
+    pass
+
+
+CAFE_LOGIN_LABELS = {"로그인", "카카오로그인", "카카오계정으로로그인", "카카오계정로그인"}
+ACCOUNT_CHOOSER_HEADINGS = {
+    "계정선택", "카카오계정선택", "계정을선택해주세요", "카카오계정을선택해주세요",
+    "로그인할계정을선택해주세요", "로그인할카카오계정을선택해주세요",
+}
+ACCOUNT_EMAIL = re.compile(r"[\w.+*•-]+@[\w.-]+\.[a-zA-Z]{2,}")
+
+
+def _compact(text):
+    return re.sub(r"[\s.!]", "", text).casefold()
+
+
+def _visible_elements(driver, kind, selector):
+    return [el for el in driver.find_elements(kind, selector) if el.is_displayed()]
+
+
+def _cafe_login_control(driver):
+    # 이 함수는 현재 문서가 다음 카페로 확인된 뒤에만 호출된다.
+    controls = _visible_elements(driver, By.CSS_SELECTOR, "a, button, [role='button']")
+    matches = [el for el in controls if el.is_enabled() and
+               _compact(el.text or el.get_dom_attribute("aria-label") or "") in CAFE_LOGIN_LABELS]
+    if len(matches) != 1:
+        return None
+    href = matches[0].get_dom_attribute("href")
+    if href and not allowed_url(urljoin(driver.current_url, href), CAFE_HOSTS | CAFE_AUTH_HOSTS):
+        return None
+    return matches[0]
+
+
+def _cafe_login_button(driver, *, click=False):
+    if cafe_page_kind(driver.current_url) != "cafe":
+        return False
+    driver.switch_to.default_content()
+    try:
+        control = _cafe_login_control(driver)
+        if control is not None:
+            if click:
+                control.click()
+            return True
+        for frame in driver.find_elements(By.CSS_SELECTOR, "iframe#cafe_main, iframe[name='cafe_main']"):
+            try:
+                driver.switch_to.frame(frame)
+                if cafe_page_kind(driver.execute_script("return location.href;")) != "cafe":
+                    continue
+                control = _cafe_login_control(driver)
+                if control is not None:
+                    if click:
+                        control.click()
+                    return True
+            except (NoSuchFrameException, StaleElementReferenceException):
+                continue
+            finally:
+                driver.switch_to.default_content()
+        return False
+    except StaleElementReferenceException:
+        return False
+
+
+def _find_auth_window(driver, original_tab, previous_handles):
+    # 클릭으로 생긴 새 창만 검사한다. 다른 기존 탭이나 사이트는 건드리지 않는다.
+    for handle in [h for h in driver.window_handles if h not in previous_handles] + [original_tab]:
+        try:
+            driver.switch_to.window(handle)
+            if cafe_page_kind(driver.current_url) == "login":
+                return handle
+        except NoSuchWindowException:
+            continue
+    return False
+
+
+def _single_kakao_account(driver):
+    # 로그인 제공자 화면의 '계정 선택' 단계에서만, 계정 후보가 하나일 때 클릭한다.
+    if not allowed_url(driver.current_url, KAKAO_AUTH_HOSTS):
+        return None
+    if _visible_elements(driver, By.CSS_SELECTOR, "input[type='password']"):
+        return None
+    headings = _visible_elements(driver, By.CSS_SELECTOR, "h1, h2, h3, [role='heading']")
+    if not any(_compact(el.text) in ACCOUNT_CHOOSER_HEADINGS for el in headings):
+        return None
+    controls = _visible_elements(driver, By.CSS_SELECTOR, "button, a, [role='button']")
+    accounts = [
+        el for el in controls if el.is_enabled()
+        and (el.get_dom_attribute("data-account-id") is not None or ACCOUNT_EMAIL.search(el.text))
+        and not any(label in _compact(el.text) for label in ("다른계정", "동의", "로그아웃", "계정삭제"))
+    ]
+    return accounts[0] if len(accounts) == 1 else None
+
+
 def read_cafe_url(url, *, temporary_session=False, browser_factory=None,
                   confirm=None, wait_seconds=10):
-    """기존 세션으로 읽고, 필요할 때만 사용자에게 로그인을 맡긴다."""
+    """카페에서 필요할 때만 로그인하고 최초 게시글에서 계속한다."""
     url = cafe_url(url)
     stage = "chrome_start"
     browser = None
     snapshot = {}
+    requires_login = object()
+
+    def scan(driver):
+        found = _visible_cafe_videos(driver, extractor, snapshot)
+        return requires_login if snapshot.get("page") == "login" else found
+
     try:
         browser = (browser_factory or new_cafe_browser)(temporary_session=temporary_session)
         stage = "article_open"
@@ -234,32 +334,84 @@ def read_cafe_url(url, *, temporary_session=False, browser_factory=None,
         browser.get(url)
         extractor = DaumCafeExtractor()
         stage = "initial_scan"
-        if allowed_url(browser.current_url, CAFE_HOSTS):
-            try:
-                return WebDriverWait(browser, min(3, wait_seconds)).until(
-                    lambda driver: _visible_cafe_videos(driver, extractor, snapshot)
-                )
-            except TimeoutException:
-                diagnostic(stage, **snapshot)
+        try:
+            outcome = WebDriverWait(browser, wait_seconds).until(scan)
+        except TimeoutException:
+            diagnostic(stage, **snapshot)
+            documents = snapshot.get("documents", [])
+            has_post = any(row["body"] or row["video_tags"] or row["player_iframes"] or row["figure_video"]
+                           for row in documents)
+            if has_post or snapshot.get("page") != "cafe" or not _cafe_login_button(browser):
+                raise
+            outcome = requires_login
+
+        if outcome is not requires_login:
+            return outcome
+
+        stage = "login_window"
+        previous_handles = set(browser.window_handles)
+        from_cafe_button = snapshot.get("page") == "cafe"
+        if from_cafe_button:
+            if not _cafe_login_button(browser, click=True):
+                raise CafeLoginIncomplete()
+            diagnostic(stage, route="cafe_button")
         else:
-            diagnostic(stage, page=cafe_page_kind(browser.current_url))
-        stage = "manual_confirmation"
-        (confirm or input)(
-            "열린 Chrome에서 필요하면 직접 로그인하고 게시글을 확인하세요. "
-            "준비가 되면 이 터미널에서 Enter: "
-        )
-        browser.switch_to.window(original_tab)
+            diagnostic(stage, route="redirect")
+        try:
+            auth_tab = WebDriverWait(browser, min(wait_seconds, 10)).until(
+                lambda driver: _find_auth_window(driver, original_tab, previous_handles)
+            )
+        except TimeoutException:
+            auth_tab = None
+
+        diagnostic(stage, result="verified_auth_window" if auth_tab is not None else "auth_window_not_found")
+        auto_completed = False
+        if auth_tab is not None:
+            stage = "account_selection"
+            try:
+                choice = WebDriverWait(browser, min(wait_seconds, 4)).until(_single_kakao_account)
+            except TimeoutException:
+                choice = None
+            if choice is None:
+                diagnostic(stage, result="no_single_verified_account")
+            else:
+                try:
+                    choice.click()
+                    diagnostic(stage, result="selected_single_account")
+
+                    def returned(driver):
+                        if auth_tab not in driver.window_handles:
+                            return True
+                        driver.switch_to.window(auth_tab)
+                        return cafe_page_kind(driver.current_url) == "cafe"
+
+                    auto_completed = WebDriverWait(browser, min(wait_seconds, 8)).until(returned)
+                except NoSuchWindowException:
+                    auto_completed = auth_tab not in browser.window_handles
+                except (TimeoutException, StaleElementReferenceException):
+                    pass
+        if not auto_completed:
+            stage = "manual_confirmation"
+            diagnostic(stage, result="user_action_required")
+            (confirm or input)(
+                "Chrome의 카카오 로그인 창에서 직접 로그인 또는 계정 선택을 마친 후 Enter: "
+            )
+
         stage = "article_reopen"
-        if browser.current_url != url:
-            diagnostic("article_reopen", page=cafe_page_kind(browser.current_url))
+        browser.switch_to.window(original_tab)
+        if auto_completed or from_cafe_button or browser.current_url != url:
+            diagnostic(stage, page=cafe_page_kind(browser.current_url))
             browser.get(url)
         stage = "confirmed_scan"
-        return WebDriverWait(browser, wait_seconds).until(
-            lambda driver: _visible_cafe_videos(driver, extractor, snapshot)
-        )
-    except (WebDriverException, OSError) as exc:
-        diagnostic(stage, error=type(exc).__name__,
-                   **(snapshot if stage == "confirmed_scan" else {}))
+        snapshot.clear()
+        outcome = WebDriverWait(browser, wait_seconds).until(scan)
+        if outcome is requires_login:
+            raise CafeLoginIncomplete()
+        return outcome
+    except (WebDriverException, OSError, CafeLoginIncomplete) as exc:
+        if not (stage == "initial_scan" and isinstance(exc, TimeoutException)):
+            diagnostic(stage, error=type(exc).__name__,
+                       **(snapshot if stage == "confirmed_scan" else {}))
         raise
     finally:
         if browser is not None:
@@ -462,8 +614,11 @@ def _run(args):
     if args.url:
         try:
             videos = read_cafe_url(args.url, temporary_session=args.temporary_session)
+        except CafeLoginIncomplete:
+            print("카카오 로그인이 완료되지 않았습니다. Chrome에서 로그인을 마친 뒤 다시 실행해 주세요.")
+            return 1
         except TimeoutException:
-            print("게시글 또는 지원되는 영상이 확인되지 않았습니다. 로그인, 게시글 권한, 영상 포함 여부를 확인해 주세요.")
+            print("지원되는 영상이 확인되지 않았습니다. 진단 로그에서 게시글과 플레이어 상태를 확인해 주세요.")
             return 1
         except (EOFError, KeyboardInterrupt):
             diagnostic("cancelled")
