@@ -500,5 +500,39 @@ class ManualCafeLoginTests(unittest.TestCase):
         self.assertEqual(log.getvalue(), "")
 
 
+    def test_cafe_login_button_inside_unnamed_cafe_iframe(self):
+        driver = self.browser()
+        frame = MagicMock()
+        frame.get_property.return_value = FRAME
+        button = MagicMock(text="로그인")
+        button.get_dom_attribute.return_value = "javascript:;"
+        state = {"inside": False}
+        driver.switch_to.default_content.side_effect = lambda: state.update(inside=False)
+        driver.switch_to.parent_frame.side_effect = lambda: state.update(inside=False)
+        driver.switch_to.frame.side_effect = lambda _: state.update(inside=True)
+        driver.execute_script.return_value = FRAME
+
+        def elements(_, selector):
+            if selector == "iframe":
+                return [] if state["inside"] else [frame]
+            return [button] if state["inside"] else []
+
+        driver.find_elements.side_effect = elements
+        self.assertTrue(app._cafe_login_button(driver))
+        button.click.assert_not_called()
+        self.assertTrue(app._cafe_login_button(driver, click=True))
+        button.click.assert_called_once()
+        self.assertFalse(state["inside"])
+
+    def test_cafe_login_ignores_iframe_that_redirects_to_other_host(self):
+        driver = self.browser()
+        frame = MagicMock()
+        frame.get_property.return_value = FRAME
+        driver.find_elements.side_effect = lambda _, selector: [frame] if selector == "iframe" else []
+        driver.execute_script.return_value = "https://unrelated.example/"
+        self.assertFalse(app._cafe_login_button(driver, click=True))
+        self.assertEqual(driver.find_elements.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

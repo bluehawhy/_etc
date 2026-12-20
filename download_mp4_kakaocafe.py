@@ -434,7 +434,7 @@ def _visible_elements(driver, kind, selector):
     return [el for el in driver.find_elements(kind, selector) if el.is_displayed()]
 
 
-def _cafe_login_control(driver):
+def _cafe_login_control(driver, base):
     # 이 함수는 현재 문서가 다음 카페로 확인된 뒤에만 호출된다.
     controls = _visible_elements(driver, By.CSS_SELECTOR, "a, button, [role='button']")
     matches = [el for el in controls if el.is_enabled() and
@@ -442,38 +442,60 @@ def _cafe_login_control(driver):
     if len(matches) != 1:
         return None
     href = matches[0].get_dom_attribute("href")
-    if href and not allowed_url(urljoin(driver.current_url, href), CAFE_HOSTS | CAFE_AUTH_HOSTS):
-        return None
+    if href and href.strip().casefold() not in {"javascript:;", "javascript:void(0)", "javascript:void(0);"}:
+        target = urljoin(base, href)
+        kakao_authorize = (allowed_url(target, {"kauth.kakao.com"})
+                           and urlsplit(target).path == "/oauth/authorize")
+        if not allowed_url(target, CAFE_HOSTS | CAFE_AUTH_HOSTS) and not kakao_authorize:
+            return None
     return matches[0]
 
 
 def _cafe_login_button(driver, *, click=False):
     if cafe_page_kind(driver.current_url) != "cafe":
         return False
-    driver.switch_to.default_content()
-    try:
-        control = _cafe_login_control(driver)
-        if control is not None:
-            if click:
-                control.click()
-            return True
-        for frame in driver.find_elements(By.CSS_SELECTOR, "iframe#cafe_main, iframe[name='cafe_main']"):
+    remaining_frames = 12
+
+    def visit(base, depth):
+        nonlocal remaining_frames
+        try:
+            control = _cafe_login_control(driver, base)
+            if control is not None:
+                if click:
+                    control.click()
+                return True
+        except StaleElementReferenceException:
+            return False
+        if depth >= 3:
+            return False
+        for frame in driver.find_elements(By.CSS_SELECTOR, "iframe"):
+            if remaining_frames <= 0:
+                break
+            remaining_frames -= 1
+            entered = False
             try:
-                driver.switch_to.frame(frame)
-                if cafe_page_kind(driver.execute_script("return location.href;")) != "cafe":
+                src = frame.get_property("src") or frame.get_dom_attribute("src") or ""
+                if not src or not allowed_url(urljoin(base, src), CAFE_HOSTS):
                     continue
-                control = _cafe_login_control(driver)
-                if control is not None:
-                    if click:
-                        control.click()
+                driver.switch_to.frame(frame)
+                entered = True
+                active = driver.execute_script("return location.href;")
+                # 실제 이동 후에도 다음 카페임을 확인한 문서에서만 버튼을 찾는다.
+                if allowed_url(active, CAFE_HOSTS) and visit(active, depth + 1):
                     return True
             except (NoSuchFrameException, StaleElementReferenceException):
                 continue
             finally:
-                driver.switch_to.default_content()
+                if entered:
+                    driver.switch_to.parent_frame()
         return False
-    except StaleElementReferenceException:
-        return False
+
+    driver.switch_to.default_content()
+    try:
+        return visit(driver.current_url, 0)
+    finally:
+        driver.switch_to.default_content()
+
 
 
 def _find_auth_window(driver, original_tab, previous_handles):
@@ -546,7 +568,10 @@ def read_cafe_url(url, *, temporary_session=False, browser_factory=None,
             documents = snapshot.get("documents", [])
             has_post = any(row["body"] or row["video_tags"] or row["player_iframes"] or row["figure_video"]
                            for row in documents)
-            if has_post or snapshot.get("page") != "cafe" or not _cafe_login_button(browser):
+            if has_post or snapshot.get("page") != "cafe":
+                raise
+            if not _cafe_login_button(browser):
+                diagnostic("login_window", result="cafe_button_not_found")
                 raise
             outcome = requires_login
 
