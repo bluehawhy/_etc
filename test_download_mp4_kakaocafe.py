@@ -581,9 +581,10 @@ class ManualCafeLoginTests(unittest.TestCase):
         button.get_dom_attribute.return_value = None
         driver.find_elements.return_value = [button]
         driver.execute_script.side_effect = [False, "agent"]
-        url = "https://media.example/adaptive.mpd?token=PRIVATE"
+        url = "https://media.example/fixture.mpd?token=PRIVATE"
         event = {"message": json.dumps({"message": {"method": "Network.responseReceived",
-                 "params": {"response": {"url": url, "status": 200}}}})}
+                 "params": {"requestId": "media", "response": {"url": url, "status": 200}}}})}
+        driver.execute_cdp_cmd.return_value = {"body": "<MPD><Period/></MPD>"}
         driver.get_log.side_effect = [[], [], [event]]
         finder = app.MpdUrlFinder.__new__(app.MpdUrlFinder)
         finder.driver = driver
@@ -591,7 +592,8 @@ class ManualCafeLoginTests(unittest.TestCase):
         with redirect_stderr(log):
             result, headers, _ = finder.find_mpd_url(PLAYER, wait_seconds=0)
         self.assertEqual(result, url)
-        self.assertEqual(headers["User-Agent"], "agent")
+        self.assertEqual(headers, {})
+        driver.get_cookies.assert_not_called()
         self.assertEqual([call.args[0] for call in driver.get.call_args_list], ["about:blank", PLAYER])
         button.click.assert_called_once()
         self.assertIn('"result": "clicked"', log.getvalue())
@@ -612,6 +614,46 @@ class ManualCafeLoginTests(unittest.TestCase):
         driver.find_elements.assert_not_called()
         driver.get_cookies.assert_not_called()
         self.assertIn('"result": "access_denied"', log.getvalue())
+
+
+    def test_protected_and_live_dash_are_not_eligible_for_export(self):
+        examples = [
+            (b'<MPD><Period><AdaptationSet><ContentProtection/></AdaptationSet></Period></MPD>',
+             "protected_stream"),
+            (b'<MPD type="dynamic"/>', "live_manifest"),
+            (b'<!DOCTYPE MPD [<!ENTITY token "SECRET">]><MPD/>', "invalid_manifest"),
+        ]
+        for body, kind in examples:
+            with self.subTest(kind=kind):
+                self.assertEqual(app._dash_manifest_kind(body), kind)
+
+    def test_standard_dash_is_saved_atomically_without_auth_headers(self):
+        output = self.log_dir / "output.mp4"
+        url = "https://media.example/example.mpd"
+        def run(argv, **kwargs):
+            self.assertEqual(argv[argv.index("-i") + 1], url)
+            self.assertNotIn("-cookies", argv)
+            self.assertNotIn("-headers", argv)
+            self.assertFalse(output.exists())
+            Path(argv[-1]).write_bytes(b"test mp4")
+            return MagicMock(returncode=0)
+        with patch.object(app.subprocess, "run", side_effect=run):
+            self.assertTrue(app.StandardDashDownloader(url, output).download())
+        self.assertEqual(output.read_bytes(), b"test mp4")
+
+
+    def test_cli_uses_standard_dash_export_for_nonlegacy_manifest(self):
+        row = {"index": 1, "title": "fixture", "iframe_url": PLAYER}
+        url = "https://media.example/fixture.mpd"
+        with patch.object(app, "read_cafe_url", return_value=[row]), \
+             patch.object(app, "MpdUrlFinder") as finder, \
+             patch.object(app, "StandardDashDownloader") as standard, \
+             patch.object(app, "KakaoMpdDownloader") as legacy:
+            finder.return_value.find_mpd_url.return_value = (url, {}, [])
+            standard.return_value.download.return_value = True
+            self.assertEqual(app.main([ARTICLE]), 0)
+        standard.assert_called_once_with(url, "fixture.mp4")
+        legacy.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1,4 +1,7 @@
 import argparse
+import base64
+import xml.etree.ElementTree as ET
+from tempfile import TemporaryDirectory
 from html import escape
 import json
 import os
@@ -715,6 +718,31 @@ def read_cafe_url(url, *, temporary_session=False, browser_factory=None,
 # ==============================================================================
 # 2. Selenium을 이용해 iframe URL에서 MPD 네트워크 주소 추출하는 Class
 # ==============================================================================
+def _dash_manifest_kind(body):
+    if not isinstance(body, bytes) or len(body) > 1024 * 1024:
+        return "invalid_manifest"
+    try:
+        # DASH manifests are UTF-8 here; fail closed on DTDs, entities and other encodings.
+        xml = body.decode("utf-8-sig")
+        if "<!DOCTYPE" in xml.upper() or "<!ENTITY" in xml.upper() or "\0" in xml:
+            return "invalid_manifest"
+        root = ET.fromstring(xml)
+    except (ValueError, ET.ParseError):
+        return "invalid_manifest"
+    if root.tag.rsplit("}", 1)[-1] != "MPD":
+        return "invalid_manifest"
+    for element in root.iter():
+        tag = element.tag.rsplit("}", 1)[-1].casefold()
+        attrs = {key.rsplit("}", 1)[-1].casefold() for key in element.attrib}
+        if tag in {"contentprotection", "pssh", "license", "laurl", "pro"} or attrs & {"default_kid", "encrypted"}:
+            return "protected_stream"
+        if any(key.startswith("{http://www.w3.org/1999/xlink}") for key in element.attrib):
+            return "external_manifest_reference"
+    if root.get("type", "static").casefold() != "static":
+        return "live_manifest"
+    return "clear"
+
+
 class MpdUrlFinder:
     def __init__(self):
         chrome_options = Options()
@@ -752,7 +780,7 @@ class MpdUrlFinder:
         return "clicked"
 
     def find_mpd_url(self, iframe_url: str, *, debug_dom=False, wait_seconds=10) -> tuple:
-        """재생 후 미디어 응답을 기다린다. 기존 adaptive.mpd만 저장 경로로 넘긴다."""
+        """재생 후 브라우저가 정상 수신한 비보호 DASH 응답을 확인한다."""
         print("  🔍 MPD 스트리밍 주소 탐색 중...")
         self.driver.get("about:blank")  # 직전 재생기를 종료한 뒤 남은 요청을 비운다.
         self.driver.get_log("performance")
@@ -760,6 +788,9 @@ class MpdUrlFinder:
         formats = set()
         statuses = set()
         refused = set()
+        pending = {}
+        checked = set()
+        manifest_issues = set()
 
         def poll(driver):
             feed = driver.get_log("performance")
@@ -787,13 +818,32 @@ class MpdUrlFinder:
                     formats.add(kind)
                     if status is not None:
                         statuses.add(status)
-                    if name == "adaptive.mpd" and status in {401, 403}:
+                    if kind == "dash" and status in {401, 403}:
                         refused.add(raw)
-                    if (name == "adaptive.mpd" and status is not None and
-                            200 <= status < 300 and raw not in refused):
-                        return raw
+                    if kind == "dash" and status is not None and 200 <= status < 300:
+                        request_id = message["params"].get("requestId")
+                        if request_id:
+                            pending[request_id] = raw
                 except (KeyError, TypeError, ValueError):
                     continue
+            for request_id, raw in pending.items():
+                if raw in refused or request_id in checked:
+                    continue
+                try:
+                    reply = driver.execute_cdp_cmd("Network.getResponseBody", {"requestId": request_id})
+                    body = (base64.b64decode(reply["body"], validate=True) if reply.get("base64Encoded")
+                            else reply["body"].encode("utf-8"))
+                except WebDriverException:
+                    continue  # 응답 본문 수신 전에 조회되면 다음 주기에서 재확인한다.
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    checked.add(request_id)
+                    manifest_issues.add("invalid_manifest")
+                    continue
+                checked.add(request_id)
+                kind = _dash_manifest_kind(body)
+                if kind == "clear":
+                    return raw
+                manifest_issues.add(kind)
             return False
 
         _debug_auth_html(self.driver, "player_open", debug_dom,
@@ -818,10 +868,16 @@ class MpdUrlFinder:
             _debug_auth_html(self.driver, "after_play", debug_dom,
                              hosts=PLAYER_HOSTS, location="player_window")
 
+        if not mpd_url and pending.keys() - checked:
+            manifest_issues.add("response_body_unavailable")
         diagnostic("media_observation", formats=sorted(formats), http_statuses=sorted(statuses),
-                   result="manifest_found" if mpd_url else "access_denied" if refused else "unsupported_or_missing")
+                   manifest_issues=sorted(manifest_issues),
+                   result="manifest_found" if mpd_url else "access_denied" if refused else
+                   "protected_stream" if "protected_stream" in manifest_issues else "unsupported_or_missing")
         if not mpd_url:
             return None, {}, []
+        if urlsplit(mpd_url).path.rsplit("/", 1)[-1].lower() != "adaptive.mpd":
+            return mpd_url, {}, []
         cookies = self.driver.get_cookies()
         user_agent = self.driver.execute_script("return navigator.userAgent;")
         return mpd_url, {"User-Agent": user_agent}, cookies
@@ -833,6 +889,31 @@ class MpdUrlFinder:
 # ==============================================================================
 # 3. Target URL(MPD)을 통해 동영상을 다운로드하고 합성하는 Class
 # ==============================================================================
+class StandardDashDownloader:
+    """브라우저에서 비보호로 확인된 일반 MPD를 FFmpeg에 넘긴다."""
+
+    def __init__(self, url, output_filename):
+        self.url = url
+        self.output_filename = Path(output_filename)
+
+    def download(self):
+        with TemporaryDirectory(prefix="daum-dash-", dir=self.output_filename.parent) as directory:
+            temp = Path(directory) / "video.mp4"
+            # 로그인 쿠키나 인증 헤더를 건네지 않는다. 네트워크 거부는 실패로 종료한다.
+            result = subprocess.run(
+                ["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+                 "-protocol_whitelist", "https,tls,tcp", "-i", self.url,
+                 "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", str(temp)],
+                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=900,
+            )
+            if result.returncode != 0 or not temp.is_file() or temp.stat().st_size == 0:
+                diagnostic("dash_export", result="ffmpeg_failed", exit_code=result.returncode)
+                return False
+            temp.replace(self.output_filename)
+            diagnostic("dash_export", result="saved")
+            return True
+
+
 class KakaoMpdDownloader:
     def __init__(
         self,
@@ -1033,10 +1114,14 @@ def _run(args):
                 diagnostic("stream_lookup", index=item["index"], result="manifest_not_found")
                 print("MPD URL을 찾지 못했습니다. 다음 영상으로 넘어갑니다.")
                 continue
-            downloader = KakaoMpdDownloader(mpd_url, headers, cookies, output_filename)
+            name = urlsplit(mpd_url).path.rsplit("/", 1)[-1].lower()
+            if name.endswith(".mpd") and name != "adaptive.mpd":
+                downloader = StandardDashDownloader(mpd_url, output_filename)
+            else:
+                downloader = KakaoMpdDownloader(mpd_url, headers, cookies, output_filename)
             try:
                 ok = downloader.download()
-            except (requests.RequestException, OSError, subprocess.CalledProcessError) as exc:
+            except (requests.RequestException, OSError, subprocess.SubprocessError) as exc:
                 diagnostic("merge" if isinstance(exc, subprocess.CalledProcessError) else "download",
                            index=item["index"], error=type(exc).__name__)
                 continue
