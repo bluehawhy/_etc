@@ -1,4 +1,5 @@
 import argparse
+from html import escape
 import json
 import os
 from contextvars import ContextVar
@@ -223,6 +224,84 @@ def _safe_dom_structure(soup, base):
     }
 
 
+_HTML_TAGS = _DOM_TAGS | {
+    "a", "aside", "br", "fieldset", "footer", "form", "h1", "h2", "h3", "header",
+    "img", "input", "label", "legend", "li", "nav", "noscript", "ol", "select", "strong",
+    "template", "textarea", "ul",
+}
+_HTML_CLASSES = _DOM_CLASSES | {
+    "account_list", "btn_account", "btn_g", "btn_login", "btn_select", "cont_login",
+    "inner_tit", "item_account", "link_account", "list_account", "tit_g", "txt_account",
+    "wrap_account", "wrap_login",
+}
+_HTML_ENUMS = {
+    "role": {"alert", "button", "dialog", "heading", "link", "list", "listitem", "main",
+             "menuitem", "region", "status", "textbox"},
+    "type": {"button", "checkbox", "email", "hidden", "password", "radio", "submit", "text"},
+}
+_HTML_UI_TEXT = {"로그인", "새로운 계정으로 로그인", "다른 계정으로 로그인", "재생", "계정 선택",
+                 "로그인할 카카오계정 선택", "카카오계정을 선택해 주세요", "확인", "취소"}
+
+
+def _masked_html(soup):
+    """원문을 기록하지 않고, 확인된 UI 표현으로만 HTML을 재구성한다."""
+    remaining = 220
+
+    def emit(node, depth):
+        nonlocal remaining
+        if remaining <= 0 or depth > 18 or node.name in {"script", "style", "meta", "link", "head"}:
+            return ""
+        remaining -= 1
+        tag = node.name if node.name in _HTML_TAGS else "div"
+        attrs = {}
+        if node.get("id") in _DOM_IDS:
+            attrs["id"] = node["id"]
+        classes = set(node.get("class", []))
+        known = classes & _HTML_CLASSES
+        if known:
+            attrs["class"] = " ".join(sorted(known))
+        if classes - known:
+            attrs["data-other-classes"] = str(len(classes - known))
+        for key, values in _HTML_ENUMS.items():
+            if node.get(key) in values:
+                attrs[key] = node[key]
+        for key in ("src", "href", "action", "srcdoc", "value", "data-video-url", "data-src"):
+            if node.has_attr(key):
+                attrs[key] = "[masked]"
+        children = [child for child in node.children if getattr(child, "name", None)]
+        inner = "".join(emit(child, depth + 1) for child in children)
+        if not children and tag in {"a", "button", "h1", "h2", "h3", "strong", "span", "label"}:
+            label = " ".join(node.get_text(" ", strip=True).split())
+            if label in _HTML_UI_TEXT:
+                inner = escape(label)
+            elif ACCOUNT_EMAIL.search(label):
+                inner = "[계정 정보 숨김]"
+            elif label:
+                inner = "[텍스트 숨김]"
+        opening = "<" + tag + "".join(f' {key}="{escape(value, quote=True)}"'
+                                       for key, value in attrs.items()) + ">"
+        if tag in {"br", "embed", "img", "input", "source"}:
+            return opening
+        return opening + inner + f"</{tag}>"
+
+    root = soup.body or soup
+    html = emit(root, 0)
+    return html + ("<!-- 구조 일부 생략 -->" if remaining <= 0 else "")
+
+
+def _debug_auth_html(browser, step, enabled, *, hosts=CAFE_AUTH_HOSTS, location="login_window"):
+    if not enabled:
+        return
+    try:
+        browser.switch_to.default_content()
+        if not allowed_url(browser.current_url, hosts):
+            return
+        diagnostic("html_snapshot", step=step, location=location,
+                   masked_html=_masked_html(BeautifulSoup(browser.page_source, "html.parser")))
+    except WebDriverException as exc:
+        diagnostic("html_snapshot", step=step, result="unavailable", error=type(exc).__name__)
+
+
 def _visible_cafe_videos(driver, extractor, snapshot=None, *, debug_dom=False):
     if snapshot is not None:
         snapshot.clear()
@@ -257,7 +336,8 @@ def _visible_cafe_videos(driver, extractor, snapshot=None, *, debug_dom=False):
                 ),
                 "parser_candidates": len(candidates),
                 "accepted_players": len(found),
-                **({"dom_structure": _safe_dom_structure(soup, base)} if debug_dom else {}),
+                **({"dom_structure": _safe_dom_structure(soup, base),
+                    "masked_html": _masked_html(soup)} if debug_dom else {}),
             })
         return found, base
 
@@ -494,6 +574,7 @@ def read_cafe_url(url, *, temporary_session=False, browser_factory=None,
         diagnostic(stage, result="verified_auth_window" if auth_tab is not None else "auth_window_not_found")
         auto_completed = False
         if auth_tab is not None:
+            _debug_auth_html(browser, "login_window", debug_dom)
             stage = "account_selection"
             try:
                 choice = WebDriverWait(browser, min(wait_seconds, 4)).until(_single_kakao_account)
@@ -501,8 +582,10 @@ def read_cafe_url(url, *, temporary_session=False, browser_factory=None,
                 choice = None
             if choice is None:
                 diagnostic(stage, result="no_single_verified_account")
+                _debug_auth_html(browser, "account_not_selected", debug_dom)
             else:
                 try:
+                    _debug_auth_html(browser, "before_account_click", debug_dom)
                     choice.click()
                     diagnostic(stage, result="selected_single_account")
 
@@ -520,6 +603,7 @@ def read_cafe_url(url, *, temporary_session=False, browser_factory=None,
         if not auto_completed:
             stage = "manual_confirmation"
             diagnostic(stage, result="user_action_required")
+            _debug_auth_html(browser, "manual_confirmation", debug_dom)
             (confirm or input)(
                 "Chrome의 카카오 로그인 창에서 직접 로그인 또는 계정 선택을 마친 후 Enter: "
             )
@@ -562,11 +646,13 @@ class MpdUrlFinder:
             options=chrome_options
         )
 
-    def find_mpd_url(self, iframe_url: str) -> tuple:
+    def find_mpd_url(self, iframe_url: str, *, debug_dom=False) -> tuple:
         """iframe 페이지에 접근하여 네트워크 로그 중 adaptive.mpd URL과 헤더, 쿠키를 추출합니다."""
         print(f"  🔍 MPD 스트리밍 주소 탐색 중...")
         self.driver.get(iframe_url)
         time.sleep(3)  # 재생 준비 대기
+        _debug_auth_html(self.driver, "player_open", debug_dom,
+                         hosts=PLAYER_HOSTS, location="player_window")
 
         mpd_url = None
         logs = self.driver.get_log("performance")
@@ -786,7 +872,8 @@ def _run(args):
             output_filename = f"{title}.mp4"
             print(f"[{item['index']}/{len(videos)}] 영상 처리 중")
             try:
-                mpd_url, headers, cookies = finder.find_mpd_url(item["iframe_url"])
+                mpd_url, headers, cookies = finder.find_mpd_url(item["iframe_url"],
+                                                                  **({"debug_dom": True} if args.debug_dom else {}))
             except WebDriverException as exc:
                 diagnostic("player_open", index=item["index"], error=type(exc).__name__)
                 continue

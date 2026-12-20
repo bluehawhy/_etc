@@ -469,5 +469,36 @@ class ManualCafeLoginTests(unittest.TestCase):
         driver.find_elements.assert_not_called()
 
 
+    def test_masked_html_keeps_controls_and_masks_auth_values_before_logging(self):
+        raw = ('<form action="https://accounts.kakao.com/PRIVATE_CALLBACK">'
+               '<h2 class="tit_g PRIVATE_CLASS">로그인할 카카오계정 선택</h2>'
+               '<button class="btn_account">user@private.example</button>'
+               '<input type="hidden" value="PRIVATE_TOKEN">'
+               '<script>const secret="PRIVATE_JS";</script></form>')
+        browser = self.browser(raw)
+        browser.current_url = SIMPLE_LOGIN
+        out = io.StringIO()
+        with redirect_stderr(out):
+            app._debug_auth_html(browser, "before_account_click", True)
+        log = out.getvalue()
+        self.assertIn("before_account_click", log)
+        self.assertIn("로그인할 카카오계정 선택", log)
+        self.assertIn("계정 정보 숨김", log)
+        self.assertIn("btn_account", log)
+        self.assertNotIn("private.example", log)
+        self.assertNotIn("PRIVATE_", log)
+        browser.get_cookies.assert_not_called()
+
+    def test_html_snapshot_skips_unrelated_domains_and_is_opt_in(self):
+        browser = self.browser("<button>PRIVATE_TEXT</button>")
+        browser.current_url = "https://accounts.kakao.com.example/login/simple/"
+        log = io.StringIO()
+        with redirect_stderr(log):
+            app._debug_auth_html(browser, "outside", True)
+            browser.current_url = SIMPLE_LOGIN
+            app._debug_auth_html(browser, "disabled", False)
+        self.assertEqual(log.getvalue(), "")
+
+
 if __name__ == "__main__":
     unittest.main()
